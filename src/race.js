@@ -128,10 +128,12 @@ export function parseTrace(trace, ms, t) {
   return { ok: true, trace: out };
 }
 
-/** Validate a posted time. Returns {ok, entry: {track, name, key, ms, splits}} or {ok: false, error}. */
-export function parseTime(body) {
+/** Validate a posted time. Returns {ok, entry: {track, name, key, ms, splits}} or {ok: false, error}. `lookup(id)` gives the
+ * track's limits or null: the open registry (raceTrack) for every request; a test may judge a closed track's lap by its limits
+ * (test/floor-laps.test.js). */
+export function parseTime(body, lookup = raceTrack) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'bad_json' };
-  const t = typeof body.track === 'string' ? raceTrack(body.track) : null;
+  const t = typeof body.track === 'string' ? lookup(body.track) : null;
   if (!t) return { ok: false, error: 'unknown_track' };
   const n = cleanName(body.name);
   if (!n.ok) return n;
