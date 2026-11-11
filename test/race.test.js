@@ -691,6 +691,21 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal((await board(e))[0].dk, await dkOf(DEV_A));
   });
 
+  test('enzo: a post with no device cannot take a name a device holds; the same on lagoon-v2 replaces as today', async () => {
+    const e = env();
+    assert.equal((await epost(e, { ...enzoLap(48000), name: 'Ana', device: DEV_A })).status, 200);
+    const before = await board(e);
+    const r = await epost(e, { ...enzoLap(47000), name: 'Ana' }, { now: NOW + 1 });
+    assert.equal(r.status, 409); assert.equal(await err(r), 'name_taken');
+    assert.deepEqual(await board(e), before);
+    const L = RACE_TRACKS['lagoon-v2'], e2 = env();
+    const lg = (ms, o = {}) => { const v = L.length / (ms / 1000), tr = []; for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]); if (tr.at(-1)[0] !== ms) tr.push([ms, L.length, 0, 0]); return { track: 'lagoon-v2', name: 'Ana', ms, splits: L.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr, ...o }; };
+    assert.equal((await post(e2, lg(60000, { device: DEV_A }))).status, 200);
+    assert.equal((await post(e2, lg(59000), { now: NOW + 1 })).status, 200);
+    const rows = JSON.parse(await e2.KV.get('race:top:lagoon-v2'));
+    assert.equal(rows.length, 1); assert.equal(rows[0].ms, 59000);
+  });
+
   test('lagoon: a row stores no dk and a second device under the same name replaces the row exactly as today', async () => {
     const e = env();
     const L = RACE_TRACKS['lagoon-v2'];

@@ -340,7 +340,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       p.entry.ak = await hashHex(`race:board:${ip}`); // the address (rows from before tokens carry this very hash as ipk)
       p.entry.ipk = p.entry.device ? await hashHex(`race:board:${ip}:${p.entry.device}`) : p.entry.ak; // the player: address and device
     }
-    if (compFor(p.entry.track) && p.entry.device) { p.entry.dk = await dkOf(p.entry.device); p.entry.lock = true; } // the competition's track: tied to the device, with no address in it
+    if (compFor(p.entry.track)) { p.entry.lock = true; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
     if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken
       console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));
