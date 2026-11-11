@@ -10,7 +10,8 @@ export const COMP = Object.freeze({
   expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries and snapshot expire
   top: 5,
   maxEntries: 5000,
-  savesPerDay: 5, // per hashed address
+  savesPerDay: 10, // stored saves per network per day
+  lookupsPerDay: 20, // handle lookups per network per day
 });
 
 /** The competition whose track this is, or null. */
@@ -53,7 +54,7 @@ export function bech32Ok(addr) {
 export function parseHandle(v) {
   if (typeof v !== 'string') return null;
   const m = /^\$([A-Za-z0-9_.-]{1,15})$/.exec(v);
-  return m ? m[1].toLowerCase() : null;
+  return m && /[A-Za-z0-9]/.test(m[1]) ? m[1].toLowerCase() : null;
 }
 
 /** `@name` or `name` to the bare X name, or null. */
@@ -101,16 +102,33 @@ export async function resolveHandle(name, fetchFn = fetch, timeoutMs = 5000) {
   const unavailable = { ok: false, error: 'handle_unavailable' };
   try {
     const run = (async () => {
-      const res = await fetchFn('https://api.handle.me/handles/' + encodeURIComponent(name), { signal: ctl.signal, headers: { accept: 'application/json' } });
+      const res = await fetchFn('https://api.handle.me/handles/' + encodeURIComponent(name), { signal: ctl.signal, redirect: 'manual', headers: { accept: 'application/json' } });
       if (res.status === 404) return { ok: false, error: 'handle_unknown' };
-      if (!res.ok) return unavailable;
-      const data = await res.json();
+      if (res.status !== 200) return unavailable;
+      const text = await res.text();
+      if (text.length > 65536) return unavailable;
+      const data = JSON.parse(text);
       const address = data?.resolved_addresses?.ada;
       return bech32Ok(address) ? { ok: true, address } : unavailable;
     })();
     run.catch(() => {}); // if the timeout wins, a late failure is not unhandled
     return (await Promise.race([run, gaveUp])) ?? unavailable;
   } catch { return unavailable; } finally { clearTimeout(timer); }
+}
+
+/** The network a limit is counted on: an IPv4 address whole, an IPv6 address by its /64 (first four groups, `::` expanded), '?' for anything else. */
+export function netOf(ip) {
+  if (typeof ip !== 'string') return '?';
+  const v = ip.trim().toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v;
+  if (!/^[0-9a-f:]+$/.test(v) || !v.includes(':')) return '?';
+  const halves = v.split('::');
+  if (halves.length > 2) return '?';
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const groups = halves.length === 2 ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head;
+  if (groups.length !== 8 || !groups.every(g => /^[0-9a-f]{1,4}$/.test(g))) return '?';
+  return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':');
 }
 
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
@@ -146,17 +164,20 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   const existing = await kv.get(key);
   if (now >= c.closesAt && existing === null) return json({ error: 'closed' }, 403, origin);
 
-  // The day's saves per hashed address; every attempt that reaches here counts, a confirm round trip included.
-  const rateKey = 'comp:' + c.id + ':rate:' + utcDay(now) + ':' + await hashHex('comp:ip:' + (req.headers.get('cf-connecting-ip') || '?'));
-  const used = Number(await kv.get(rateKey)) || 0;
-  if (used >= c.savesPerDay) return json({ error: 'rate' }, 429, origin);
-  await kv.put(rateKey, String(used + 1), { expirationTtl: 2 * 86400 });
+  // Limits are per network (IPv4 address, IPv6 /64). Stored saves are counted after the write, handle lookups before the call.
+  const net = await hashHex('comp:net:' + netOf(req.headers.get('cf-connecting-ip')));
+  const day = utcDay(now), saveKey = 'comp:' + c.id + ':rate:' + day + ':' + net, lookupKey = 'comp:' + c.id + ':lookups:' + day + ':' + net;
+  const saves = Number(await kv.get(saveKey)) || 0;
+  if (saves >= c.savesPerDay) return json({ error: 'rate' }, 429, origin);
 
   const count = Number(await kv.get(countKey(c))) || 0;
   if (existing === null && count >= c.maxEntries) return json({ error: 'full' }, 403, origin);
 
   let address = wallet;
   if (handle) {
+    const looked = Number(await kv.get(lookupKey)) || 0;
+    if (looked >= c.lookupsPerDay) return json({ error: 'rate' }, 429, origin);
+    await kv.put(lookupKey, String(looked + 1), { expirationTtl: 2 * 86400 });
     const h = await resolveHandle(handle, fetchFn, handleMs);
     if (!h.ok) return json({ error: h.error }, h.error === 'handle_unknown' ? 404 : 503, origin);
     if (body.confirm !== h.address) return json({ ok: false, confirm: { handle, address: h.address } }, 200, origin);
@@ -164,6 +185,7 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   }
 
   await kv.put(key, JSON.stringify({ name, x, wallet: address, handle: handle ?? null, at: now }), { expiration: c.expiresAt / 1000 });
+  await kv.put(saveKey, String(saves + 1), { expirationTtl: 2 * 86400 });
   if (existing === null) await kv.put(countKey(c), String(count + 1), { expiration: c.expiresAt / 1000 });
   return json({ ok: true, entered: true }, 200, origin);
 }

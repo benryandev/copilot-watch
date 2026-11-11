@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { COMP, parseEntry, dkOf, entryKey, countKey, resolveHandle, handleCompApi } from '../src/comp.js';
+import { COMP, parseEntry, parseHandle, netOf, dkOf, entryKey, countKey, resolveHandle, handleCompApi } from '../src/comp.js';
 import { RACE_ORIGINS, hashHex } from '../src/race.js';
 import { openTracks } from '../src/race-tracks.js';
 import registry from '../src/tracks.json' with { type: 'json' };
@@ -111,14 +111,53 @@ test('the close to the millisecond', async () => {
   assert.equal(r.status, 200);
 });
 
-test('five saves a day per address, the sixth is 429 rate; the next day starts fresh; another address is free', async () => {
+test('netOf: IPv4 whole, IPv6 by its /64, compressed forms expanded, unknown as ?', () => {
+  assert.equal(netOf('1.2.3.4'), '1.2.3.4');
+  assert.equal(netOf('2001:db8:1:2:3:4:5:6'), '2001:db8:1:2');
+  assert.equal(netOf('2001:db8:1:2:ffff::1'), '2001:db8:1:2');
+  assert.equal(netOf('2001:DB8:0:0::1'), '2001:db8:0:0');
+  assert.equal(netOf('2001:db8::1'), '2001:db8:0:0');
+  assert.equal(netOf('::1'), '0:0:0:0');
+  assert.equal(netOf('::'), '0:0:0:0');
+  assert.equal(netOf('fe80::'), 'fe80:0:0:0');
+  assert.equal(netOf('2001:0db8:0001:0002::'), '2001:db8:1:2');
+  assert.equal(netOf('?'), '?');
+  assert.equal(netOf(''), '?');
+  assert.equal(netOf(null), '?');
+  assert.equal(netOf('nonsense'), '?');
+});
+
+test('parseHandle refuses a handle with no letter or digit', () => {
+  for (const h of ['$.', '$..', '$-', '$_', '$-._']) assert.equal(parseHandle(h), null, h);
+  assert.equal(parseHandle('$a.'), 'a.'); assert.equal(parseHandle('$_1'), '_1');
+});
+
+test('COMP limits: ten stored saves and twenty lookups a day', () => {
+  assert.equal(COMP.savesPerDay, 10); assert.equal(COMP.lookupsPerDay, 20);
+});
+
+test('ten stored saves a day per network, the eleventh is 429 rate; the next day is fresh; another network is free; IPv6 shares its /64', async () => {
   const e = env();
-  for (let i = 0; i < 5; i++) assert.equal((await enter(e, good({ name: 'N' + i }), { ip: '5.5.5.5' })).status, 200);
-  const r = await enter(e, good({ name: 'N6' }), { ip: '5.5.5.5' });
+  for (let i = 0; i < 10; i++) assert.equal((await enter(e, good({ name: 'N' + i }), { ip: '5.5.5.5' })).status, 200);
+  const r = await enter(e, good({ name: 'N11' }), { ip: '5.5.5.5' });
   assert.equal(r.status, 429); assert.equal(await err(r), 'rate');
-  assert.equal((await enter(e, good({ name: 'N7' }), { ip: '6.6.6.6' })).status, 200);
-  assert.equal((await enter(e, good({ name: 'N8' }), { ip: '5.5.5.5', now: NOW + 86400000 })).status, 200);
+  assert.equal((await enter(e, good({ name: 'N12' }), { ip: '6.6.6.6' })).status, 200);
+  assert.equal((await enter(e, good({ name: 'N13' }), { ip: '5.5.5.5', now: NOW + 86400000 })).status, 200);
   assert.ok([...e.KV.m.keys()].some(k => k.startsWith('comp:enzo-2026:rate:2026-11-20:')));
+  const e6 = env();
+  for (let i = 0; i < 10; i++) assert.equal((await enter(e6, good({ name: 'M' + i }), { ip: `2001:db8:1:2:${i}::${i}` })).status, 200);
+  assert.equal((await enter(e6, good(), { ip: '2001:db8:1:2:ffff::9' })).status, 429);
+  assert.equal((await enter(e6, good(), { ip: '2001:db8:1:3::9' })).status, 200);
+});
+
+test('refusals and the confirm answer do not use up a save', async () => {
+  const e = env(); const fetchFn = handleFetch();
+  for (let i = 0; i < 15; i++) await enter(e, good({ name: '' }), { ip: '4.4.4.4' }); // validation
+  for (let i = 0; i < 12; i++) await enter(e, good({ wallet: '$benryan' }), { ip: '4.4.4.4', fetchFn }); // confirm answers
+  await e.KV.put(countKey(COMP), '5000');
+  for (let i = 0; i < 12; i++) await enter(e, good({ device: DEV2 }), { ip: '4.4.4.4' }); // full
+  await e.KV.put(countKey(COMP), '0');
+  assert.equal((await enter(e, good(), { ip: '4.4.4.4' })).status, 200);
 });
 
 test('the entry ceiling: a new entry at 5000 is full, a correction is not', async () => {
@@ -148,16 +187,42 @@ test('a handle entry needs the confirm round trip and stores both', async () => 
   assert.equal(await e.KV.get(countKey(COMP)), '1');
 });
 
-test('the confirm attempt counts toward the day\'s save limit but not the ceiling', async () => {
-  const e = env();
-  const fetchFn = handleFetch();
-  for (let i = 0; i < 5; i++) await enter(e, good({ wallet: '$benryan' }), { fetchFn, ip: '7.7.7.7' });
+test('handle lookups are limited to twenty a day per network, counted before the call', async () => {
+  const e = env(); let calls = 0;
+  const fetchFn = async (...a) => { calls++; return handleFetch()(...a); };
+  for (let i = 0; i < 20; i++) await enter(e, good({ wallet: '$benryan' }), { fetchFn, ip: '7.7.7.7' });
+  assert.equal(calls, 20);
   const r = await enter(e, good({ wallet: '$benryan', confirm: FIX.benryan }), { fetchFn, ip: '7.7.7.7' });
-  assert.equal(r.status, 429);
+  assert.equal(r.status, 429); assert.equal(await err(r), 'rate'); assert.equal(calls, 20);
   assert.equal(await e.KV.get(countKey(COMP)), null);
-  await e.KV.put(countKey(COMP), '5000');
-  const r2 = await enter(e, good({ wallet: '$benryan' }), { fetchFn, ip: '8.8.8.8' });
-  assert.equal(r2.status, 403); assert.equal(await err(r2), 'full');
+  assert.equal((await enter(e, good({ wallet: '$benryan' }), { fetchFn, ip: '8.8.8.8' })).status, 200);
+  // a failed lookup is still counted
+  const e2 = env();
+  for (let i = 0; i < 20; i++) await enter(e2, good({ wallet: '$benryan' }), { fetchFn: async () => { throw new Error('x'); }, ip: '3.3.3.3', handleMs: 20 });
+  assert.equal((await enter(e2, good({ wallet: '$benryan' }), { fetchFn, ip: '3.3.3.3' })).status, 429);
+  // a full refusal never reaches the handle service
+  const e3 = env(); await e3.KV.put(countKey(COMP), '5000'); calls = 0;
+  assert.equal(await err(await enter(e3, good({ wallet: '$benryan' }), { fetchFn })), 'full'); assert.equal(calls, 0);
+});
+
+test('a handle entry at the save limit is refused 429 before the handle service is called', async () => {
+  const e = env(); let calls = 0;
+  for (let i = 0; i < 10; i++) await enter(e, good({ name: 'N' + i }), { ip: '2.2.2.2' });
+  const r = await enter(e, good({ wallet: '$benryan' }), { ip: '2.2.2.2', fetchFn: async () => { calls++; return handleFetch()('https://api.handle.me/handles/benryan'); } });
+  assert.equal(r.status, 429); assert.equal(calls, 0);
+});
+
+test('the handle fetch does not follow redirects, wants a 200, and caps the body', async () => {
+  let init;
+  const ok = (body, status = 200) => async (u, o) => { init = o; return new Response(body, { status }); };
+  const good200 = JSON.stringify({ resolved_addresses: { ada: FIX.benryan } });
+  assert.equal((await resolveHandle('x', ok(good200))).ok, true); assert.equal(init.redirect, 'manual');
+  for (const st of [301, 302, 204, 201, 403, 500]) assert.deepEqual(await resolveHandle('x', ok(good200, st)), { ok: false, error: 'handle_unavailable' }, String(st));
+  assert.deepEqual(await resolveHandle('x', ok('', 404)), { ok: false, error: 'handle_unknown' });
+  const pad = (n) => JSON.stringify({ resolved_addresses: { ada: FIX.benryan }, pad: 'x'.repeat(n) });
+  const base = pad(0).length;
+  assert.equal((await resolveHandle('x', ok(pad(65536 - base)))).ok, true); // exactly 65,536 characters
+  assert.deepEqual(await resolveHandle('x', ok(pad(65536 - base + 1))), { ok: false, error: 'handle_unavailable' });
 });
 
 test('handle service down, slow or unknown: refused, nothing saved', async () => {
@@ -202,6 +267,12 @@ test('no response carries dk, and only the confirm answer carries a wallet or ha
   await grab(await enter(e, good(), { origin: 'https://evil.example' }));
   await grab(await enter(e, good({ wallet: '$benryan', confirm: FIX.benryan }), { fetchFn: handleFetch() }));
   await grab(await enter(e, good({ wallet: '$benryan' }), { fetchFn: async () => new Response('', { status: 404 }) }));
+  await grab(await enter(e, good({ wallet: '$benryan' }), { fetchFn: async () => { throw new Error('x'); }, handleMs: 20 })); // 503
+  await grab(await enter(e, good({ device: DEV2 }), { now: COMP.payAt })); // closed
+  await grab(await enter(e, good({ comp: 'nope' }))); // unknown_comp
+  await e.KV.put(countKey(COMP), '5000');
+  await grab(await enter(e, good({ device: 'c'.repeat(32) }))); // full
+  for (let i = 0; i < 11; i++) await grab(await enter(e, good({ name: 'R' + i }), { ip: '3.3.3.3' })); // up to the 429
   await grab(await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { lookup }));
   await grab(await handleCompApi(req('GET', '/comp/nothing'), e, { lookup }));
   for (const b of bodies) {
