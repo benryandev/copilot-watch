@@ -706,6 +706,20 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal(rows.length, 1); assert.equal(rows[0].ms, 59000);
   });
 
+  test('enzo: a device improving its own row from an address that already holds five rows is not refused address_full', async () => {
+    const e = env(), ip2 = '8.8.8.2';
+    const ak2 = await hashHex(`race:board:${ip2}`);
+    for (let i = 0; i < RACE_ADDR_ROWS; i++) await addTime(e.KV, { track: 'enzo-v1', name: 'Other' + i, key: 'other' + i, ms: 55000 + i, splits: [1], trace: null, ipk: 'ipk' + i, ak: ak2, dk: 'dk' + i, lock: true }, NOW);
+    assert.equal((await epost(e, { ...enzoLap(48000), name: 'Ana', device: DEV_A }, { ip: '8.8.8.1' })).status, 200);
+    const r = await epost(e, { ...enzoLap(47000), name: 'Ana', device: DEV_A }, { ip: ip2, now: NOW + 1 });
+    assert.equal(r.status, 200);
+    const j = await r.json(); assert.equal(j.rank, 1); assert.equal(j.best, true);
+    const rows = (await board(e)).filter(x => x.name === 'Ana');
+    assert.equal(rows.length, 1); assert.equal(rows[0].ms, 47000);
+    // a new name from that full address is still refused
+    assert.equal(await err(await epost(e, { ...enzoLap(46000), name: 'Brand New', device: 'c'.repeat(32) }, { ip: ip2, now: NOW + 2 })), 'address_full');
+  });
+
   test('lagoon: a row stores no dk and a second device under the same name replaces the row exactly as today', async () => {
     const e = env();
     const L = RACE_TRACKS['lagoon-v2'];

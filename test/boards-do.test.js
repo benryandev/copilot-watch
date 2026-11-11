@@ -134,3 +134,9 @@ test('raceAdd through the object keeps dk on the row and returns name_taken to a
   const rows = await rowsOf(await call(b, 'read', {}, k));
   assert.equal(rows.length, 1); assert.equal(rows[0].ms, 50000);
 });
+
+test('a lagoon-v2 post through the object stores no dk key', async () => {
+  const b = new Boards(fakeCtx(), { KV: memKV() });
+  assert.equal((await (await call(b, 'raceAdd', { entry: entry('Tynus', 30313), now: 1 })).json()).best, true);
+  assert.ok(!JSON.stringify(await rowsOf(await call(b, 'read'))).includes('"dk"'));
+});
