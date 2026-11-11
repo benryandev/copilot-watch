@@ -3,7 +3,7 @@
 // board from before the other and the second write erased the first's row (CryptoNinja's 30.372 on the Lagoon). Here
 // the same merge rules (race.js addTime/removeTime, arcade.js addScore/removeScore) run one request at a time over the
 // object's own storage, and every change is mirrored to the same KV key, so KV stays current for a rollback.
-// Lives in copilot-world (wrangler.world.toml), never in copilot-watch: a DO migration must not touch the alerts.
+// The source sits in copilot-watch's src but deploys with copilot-world (wrangler.world.toml), never with the alerts worker: a DO migration must not touch the alerts.
 import { addTime, removeTime, frozenKey } from './race.js';
 import { addScore, removeScore } from './arcade.js';
 
@@ -59,7 +59,11 @@ export class Boards {
     try { body = await req.json(); } catch { return reply({ error: 'bad_json' }, 400); }
     const { op, key, args = {} } = body || {};
     if (op === 'reseed') { // the writer was off and KV moved on: drop this copy, seed again on the next request
-      await this.ctx.blockConcurrencyWhile(() => this.ctx.storage.deleteAll());
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const frozen = await this.ctx.storage.list({ prefix: 'race:frozen:' }); // the board as it stood at the close exists nowhere else: keep it
+        await this.ctx.storage.deleteAll();
+        for (const [k, v] of frozen) await this.ctx.storage.put(k, v);
+      });
       return reply({ ok: true });
     }
     if (!Object.hasOwn(OPS, op) || typeof key !== 'string') return reply({ error: 'bad_op' }, 400);

@@ -8,7 +8,7 @@ import { memKV } from './kv-mem.js';
 // A stand-in for a Durable Object's ctx: Map-backed storage, and blockConcurrencyWhile running callbacks one at a time
 function fakeCtx() {
   const m = new Map(); let chain = Promise.resolve();
-  const storage = { get: async k => m.has(k) ? m.get(k) : undefined, put: async (k, v) => { m.set(k, v); }, delete: async k => m.delete(k), deleteAll: async () => m.clear(), m };
+  const storage = { get: async k => m.has(k) ? m.get(k) : undefined, put: async (k, v) => { m.set(k, v); }, delete: async k => m.delete(k), deleteAll: async () => m.clear(), list: async ({ prefix = '' } = {}) => new Map([...m].filter(([k]) => k.startsWith(prefix))), m };
   return { storage, blockConcurrencyWhile: fn => (chain = chain.then(fn, fn)) };
 }
 const KEY = 'race:top:lagoon-v2';
@@ -57,6 +57,17 @@ test('a failed mirror write still answers ok, keeps the row and logs board mirro
   } finally { console.log = orig; }
   assert.equal((await rowsOf(await call(b, 'read'))).length, 1);
   assert.equal(logs.filter(l => l.startsWith('board mirror failed')).length, 1);
+});
+
+test('reseed keeps the rows frozen at the close and still reseeds the board from KV', async () => {
+  const kv = memKV(), ctx = fakeCtx(), b = new Boards(ctx, { KV: kv });
+  await kv.put(KEY, JSON.stringify([{ name: 'Old', ms: 30000 }]));
+  await call(b, 'read');
+  await ctx.storage.put('race:frozen:lagoon-v2', JSON.stringify([{ name: 'Then', ms: 31000, at: 1 }]));
+  await kv.put(KEY, JSON.stringify([{ name: 'New', ms: 29000 }]));
+  assert.equal((await call(b, 'reseed')).status, 200);
+  assert.deepEqual(await (await call(b, 'raceFrozen', { track: 'lagoon-v2' })).json(), { frozen: [{ name: 'Then', ms: 31000, at: 1 }] });
+  assert.equal((await rowsOf(await call(b, 'read')))[0].name, 'New');
 });
 
 test('reseed drops the stale copy so the next request reads KV', async () => {
