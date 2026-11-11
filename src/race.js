@@ -167,7 +167,7 @@ export const getBoard = async (kv, track) => (await kv.get(boardKey(track), 'jso
  *  a slower one changes nothing (one player filled nine of the top ten under name variants, 1 Nov 2026). One address
  *  (entry.ak) holds at most RACE_ADDR_ROWS rows, so clearing storage for a fresh token cannot refill the board from one
  *  connection: a post that would add a row past that is refused with error 'address_full', while a post that replaces a
- *  row the address already holds, or any row of the same name, player or competition device (wherever it was posted from), always goes through. Rows from before tokens carry the address hash as ipk and no ak.
+ *  row the address already holds, always goes through; on the competition's track (entry.lock) so does a post that replaces any row of its own name or device, wherever that row was posted from. Rows from before tokens carry the address hash as ipk and no ak.
  *  Returns {rank (1-based or null), best, rows, error?}. */
 export async function addTime(kv, entry, now = Date.now()) {
   const rows = await getBoard(kv, entry.track);
@@ -178,7 +178,7 @@ export async function addTime(kv, entry, now = Date.now()) {
   if (held && held.ms <= entry.ms) return { rank: rows.indexOf(held) + 1, best: false, rows };
   if (entry.ak) {
     const mine = rows.filter(r => (r.ak || r.ipk) === entry.ak);
-    if (mine.length >= RACE_ADDR_ROWS && !rows.some(same)) return { rank: null, best: false, rows, error: 'address_full' };
+    if (mine.length >= RACE_ADDR_ROWS && !(entry.lock ? rows : mine).some(same)) return { rank: null, best: false, rows, error: 'address_full' };
   }
   const row = { id: newId(), name: entry.name, key: entry.key, ipk: entry.ipk || null, ak: entry.ak || null, ms: entry.ms, splits: entry.splits, trace: entry.trace || null, at: now, ...(entry.dk ? { dk: entry.dk } : {}) };
   const next = [...rows.filter(r => !same(r)), row].sort(order).slice(0, RACE_KEEP);

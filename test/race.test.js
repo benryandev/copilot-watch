@@ -720,6 +720,15 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal(await err(await epost(e, { ...enzoLap(46000), name: 'Brand New', device: 'c'.repeat(32) }, { ip: ip2, now: NOW + 2 })), 'address_full');
   });
 
+  test('lagoon: a post from a full address whose name matches a row held by another address is still refused address_full', async () => {
+    const kv = memKV(), ent = (o) => ({ track: 'lagoon-v2', splits: [1], trace: null, ...o });
+    await addTime(kv, ent({ name: 'Ana', key: 'ana', ms: 60000, ipk: 'ipA', ak: 'addr1' }), 1);
+    for (let i = 0; i < RACE_ADDR_ROWS; i++) await addTime(kv, ent({ name: 'O' + i, key: 'o' + i, ms: 65000 + i, ipk: 'ip' + i, ak: 'addr2' }), 1);
+    const r = await addTime(kv, ent({ name: 'Ana', key: 'ana', ms: 59000, ipk: 'ipB', ak: 'addr2' }), 2);
+    assert.equal(r.error, 'address_full');
+    assert.equal((await getBoard(kv, 'lagoon-v2')).find(x => x.key === 'ana').ms, 60000);
+  });
+
   test('lagoon: a row stores no dk and a second device under the same name replaces the row exactly as today', async () => {
     const e = env();
     const L = RACE_TRACKS['lagoon-v2'];
