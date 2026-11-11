@@ -37,11 +37,9 @@ test('sanity: checkpoints increasing and inside the lap, minMs at most length / 
 });
 test("src/tracks.json matches the site's copy (skipped when no sibling checkout is present)", (t) => {
   const root = resolve(import.meta.dirname, '..');
-  const c = [process.env.CHECK_DIR && resolve(process.env.CHECK_DIR, 'ecosystem/tracks/tracks.json'),
-    resolve(root, '../copilot-check-enzo/ecosystem/tracks/tracks.json'),
-    resolve(root, '../copilot-check-lagoon-v2/ecosystem/tracks/tracks.json'),
-    resolve(root, '../copilot-check-lagoon/ecosystem/tracks/tracks.json'),
-    resolve(root, '../copilot-check-venue/ecosystem/tracks/tracks.json'), resolve(root, '../copilot-check-registry/ecosystem/tracks/tracks.json'), resolve(root, '../copilot-check/ecosystem/tracks/tracks.json')].filter(Boolean);
+  // CHECK_DIR (the site checkout to compare with) wins; otherwise the canonical sibling, ../copilot-check. No worktree paths: a
+  // stale worktree beside this one must never stand in for the site (final review I4, 12 Nov 2026)
+  const c = [process.env.CHECK_DIR && resolve(process.env.CHECK_DIR, 'ecosystem/tracks/tracks.json'), resolve(root, '../copilot-check/ecosystem/tracks/tracks.json')].filter(Boolean);
   const sib = c.find(existsSync);
   if (!sib) return t.skip('no copilot-check checkout beside this one');
   assert.equal(readFileSync(resolve(root, 'src/tracks.json'), 'utf8'), readFileSync(sib, 'utf8'));
