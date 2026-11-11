@@ -1,0 +1,37 @@
+{
+  "lagoon-v2": {
+    "name": "The Lagoon",
+    "checkpoints": [
+      156,
+      196,
+      235,
+      364,
+      432,
+      496,
+      562,
+      634,
+      670,
+      714,
+      744
+    ],
+    "length": 847,
+    "minMs": 28803,
+    "maxSpeed": 30.8,
+    "segMaxSpeed": 38
+  },
+  "realfi-v1": {
+    "name": "RealFi Raceway",
+    "checkpoints": [
+      211,
+      300,
+      420,
+      500,
+      550
+    ],
+    "length": 642,
+    "minMs": 22138,
+    "maxSpeed": 29,
+    "segMaxSpeed": 36,
+    "note": "pinned to the worker constants of 1 Nov 2026 until the optimiser-derived limits are adopted"
+  }
+}

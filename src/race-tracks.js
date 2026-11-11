@@ -14,11 +14,16 @@ function isOpen(t) {
   if (!Array.isArray(cps) || !cps.length) return false;
   return cps.every((c, i) => Number.isInteger(c) && c > 0 && c < length && (i === 0 || c > cps[i - 1]));
 }
+/** Registry ids that carry their limits but are closed on purpose (the site's file is copied byte for byte, so the switch lives
+ * here): Circuito Enzo, 11 Nov 2026, until the owner opens it. A closed id is absent from RACE_TRACKS, so a lap, a board read,
+ * a ghost read, a funnel event and a stats read for it all fail unknown_track and nothing is stored; it stays in TRACK_IDS, so
+ * its zone is still known to the room. To open it, remove its id here. */
+export const CLOSED_TRACKS = Object.freeze(['enzo-v1']);
 /** The open entries of a registry JSON, each reduced to { name, checkpoints, length, minMs, maxSpeed, segMaxSpeed }. */
-export function openTracks(json) {
+export function openTracks(json, closed = CLOSED_TRACKS) {
   const out = {};
   for (const [id, t] of Object.entries(json ?? {})) {
-    if (isOpen(t)) out[id] = { name: t.name, checkpoints: t.checkpoints, length: t.length, minMs: t.minMs, maxSpeed: t.maxSpeed, segMaxSpeed: t.segMaxSpeed };
+    if (!closed.includes(id) && isOpen(t)) out[id] = { name: t.name, checkpoints: t.checkpoints, length: t.length, minMs: t.minMs, maxSpeed: t.maxSpeed, segMaxSpeed: t.segMaxSpeed };
   }
   return out;
 }

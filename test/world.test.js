@@ -515,7 +515,7 @@ test('room: an emote goes to everyone else, not back to the sender; garbage is b
 });
 
 // ---- zones: venues share the room, each sees only its own zone ----
-import { WORLD_HUB_TRACK, ZONE_RE, parseZone, RETIRED_ZONES } from '../src/world.js';
+import { WORLD_HUB_TRACK, ZONE_RE, parseZone, RETIRED_ZONES, WORLD_RACE_TRACKS } from '../src/world.js';
 import { raceTrack } from '../src/race-tracks.js';
 import { RACE_TRACKS, TRACK_IDS } from '../src/race-tracks.js';
 
@@ -730,4 +730,11 @@ test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no 
 test('room: the version names the deploy that relays a pose level', async () => {
   const { WORLD_VERSION } = await import('../src/world.js');
   assert.equal(WORLD_VERSION, '2026-11-11.1');
+});
+
+// Circuito Enzo (11 Nov 2026): closed in the registry, its zone and its far corner still belong to the room
+test('enzo-v1 is a known zone while closed, and a pose at the track\'s far corner (45 m inside the site\'s 575 m edge) passes', () => {
+  assert.equal(parseZone('enzo-v1'), 'enzo-v1'); assert.ok(!WORLD_RACE_TRACKS.includes('enzo-v1'), 'no live races there');
+  const r = 575 - 45, a = Math.PI / 4;
+  assert.equal(parsePose({ x: r * Math.cos(a), z: -r * Math.sin(a), h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 575 + 30, h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 606, h: 0, s: 0 }).ok, false);
 });
