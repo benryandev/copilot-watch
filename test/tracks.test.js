@@ -29,10 +29,16 @@ test('every key in src/tracks.json is a sane entry, and every one is open (a bro
   for (const id of Object.keys(registry)) assert.equal(Object.hasOwn(RACE_TRACKS, id), !CLOSED_TRACKS.includes(id), `${id} is open unless it is closed on purpose`); // the Lagoon has its limits (5 Nov 2026)
   for (const id of Object.keys(RACE_TRACKS)) assert.ok(Object.hasOwn(registry, id), id);
 });
-test('sanity: checkpoints increasing and inside the lap, minMs at most length / maxSpeed × 1000 × 1.05', () => {
-  for (const [id, t] of Object.entries(RACE_TRACKS)) {
+// Every track with limits, closed ones too (they open with these). minMs lies between a lap at maxSpeed all the way round (the
+// trace check refuses anything faster, so a lower minMs would mean nothing) and a lap averaging 20 m/s (the dirt top is 24; a
+// higher minMs would refuse real laps). Until 12 Nov 2026 the upper bound was length / maxSpeed × 1.05, which only held while
+// maxSpeed was the floor lap's average × 1.08: Circuito Enzo's covers its ramp boost on tarmac (36.4), so it would have failed
+// on opening day (final review C1 and I2).
+test('sanity: checkpoints increasing and inside the lap, minMs between a lap at maxSpeed and a lap at 20 m/s', () => {
+  for (const [id, t] of Object.entries(openTracks(registry, []))) {
     assert.ok(t.checkpoints.every((c, i) => c > 0 && c < t.length && (i === 0 || c > t.checkpoints[i - 1])), id);
-    assert.ok(t.minMs <= t.length / t.maxSpeed * 1000 * 1.05, id);
+    assert.ok(t.minMs >= t.length / t.maxSpeed * 1000, `${id}: minMs ${t.minMs} under a lap at maxSpeed`);
+    assert.ok(t.minMs <= t.length / 20 * 1000, `${id}: minMs ${t.minMs} over a lap at 20 m/s`);
   }
 });
 test("src/tracks.json matches the site's copy (skipped when no sibling checkout is present)", (t) => {
