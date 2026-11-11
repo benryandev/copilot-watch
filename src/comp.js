@@ -1,6 +1,7 @@
 // The Circuito Enzo lap-time competition: its fixed values, and the pure parsing of an entry.
 import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, isAdmin } from './race.js';
 import { raceTrack } from './race-tracks.js';
+import { BOARD_BUSY } from './boards.js';
 
 export const COMP = Object.freeze({
   id: 'enzo-2026',
@@ -132,41 +133,35 @@ export function netOf(ip) {
 }
 
 // ---- the organiser's side: standings, the snapshot, deletion ----
+// Every request here stays inside 40 KV operations, so it works whatever the plan's per-request limit is.
 
 export const snapshotKey = c => 'comp:' + c.id + ':snapshot';
 const entryPrefix = c => 'comp:' + c.id + ':entry:';
+const PAGE = 35; // entry reads, entry deletes or entries listed in one request
 
-/** Every key under a prefix, following the cursor past KV's 1,000-key pages. */
-async function listAll(kv, prefix) {
-  const names = [];
-  let cursor;
-  do {
-    const page = await kv.list({ prefix, ...(cursor ? { cursor } : {}) });
-    for (const k of page.keys) names.push(k.name);
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
-  return names;
-}
-
-/** The first `limit` board rows that have an entry, in board order, each with its entry, and how many faster rows had none. */
-async function eligibleRows(env, c, rows, limit) {
+/** Walk board rows in order until `limit` have an entry, or `reads` entry reads are spent. Rows posted at or after `before` are ignored (not counted). */
+async function eligibleRows(env, c, rows, limit, { reads = PAGE, before = Infinity } = {}) {
   const out = [];
-  let skipped = 0;
+  let skipped = 0, spent = 0, truncated = false;
   for (const r of rows) {
     if (out.length >= limit) break;
-    const entry = r.dk ? await env.KV.get(entryKey(c, r.dk), 'json') : null;
+    if (r.at >= before) continue;
+    if (!r.dk) { skipped++; continue; }
+    if (spent >= reads) { truncated = true; break; }
+    spent++;
+    const entry = await env.KV.get(entryKey(c, r.dk), 'json');
     if (entry) out.push({ row: r, entry }); else skipped++;
   }
-  return { out, skipped };
+  return { out, skipped, truncated };
 }
 
-/** Store the top eligible rows as the competition's result. Only within 24 h after the close, and never over an existing snapshot, unless forced. */
-export async function takeSnapshot(env, now, { force = false } = {}) {
+/** Store the top eligible rows as they stood at the close (laps posted from closesAt on are ignored). Only within 24 h after the close, and never over an existing snapshot, unless forced. */
+export async function takeSnapshot(env, now, { force = false, reads = PAGE } = {}) {
   const c = COMP;
   if (!force && !(now >= c.closesAt && now < c.closesAt + 86400000)) return { rows: 0, stored: false };
   if (!force && (await env.KV.get(snapshotKey(c))) !== null) return { rows: 0, stored: false };
-  const { out, skipped } = await eligibleRows(env, c, await readBoard(env, c.track), c.top);
-  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, skipped, rows: out.map(x => x.row) }), { expiration: c.expiresAt / 1000 });
+  const { out, skipped, truncated } = await eligibleRows(env, c, await readBoard(env, c.track), c.top, { reads, before: c.closesAt });
+  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, skipped, ...(truncated ? { truncated } : {}), rows: out.map(x => x.row) }), { expiration: c.expiresAt / 1000 });
   return { rows: out.length, stored: true };
 }
 
@@ -177,44 +172,50 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/comp/standings') {
-    let rows, skipped, at = now;
+    let rows, skipped, truncated = false, at = now;
     if (url.searchParams.get('snapshot') === '1') {
       const snap = await kv.get(snapshotKey(c), 'json');
       if (!snap) return json({ error: 'no_snapshot' }, 404, origin);
-      at = snap.at; skipped = snap.skipped ?? 0;
+      at = snap.at; skipped = snap.skipped ?? 0; truncated = !!snap.truncated;
       rows = [];
-      for (const r of snap.rows) rows.push({ row: r, entry: r.dk ? await kv.get(entryKey(c, r.dk), 'json') : null }); // entries fresh: a corrected wallet shows
+      for (const r of snap.rows.slice(0, c.top)) rows.push({ row: r, entry: r.dk ? await kv.get(entryKey(c, r.dk), 'json') : null }); // entries fresh: a corrected wallet shows
     } else {
       const el = await eligibleRows(env, c, await readBoard(env, c.track), c.top);
-      rows = el.out; skipped = el.skipped;
+      rows = el.out; skipped = el.skipped; truncated = el.truncated;
     }
     const outRows = [];
     for (const [i, { row: r, entry }] of rows.entries()) {
-      let handleNow = null, handleMoved = false;
+      let handleNow = null, handleMoved = false, handleError = false;
       if (entry?.handle) {
         const h = await resolveHandle(entry.handle, fetchFn, handleMs);
-        if (h.ok) { handleNow = h.address; handleMoved = h.address !== entry.wallet; }
+        if (h.ok) { handleNow = h.address; handleMoved = h.address !== entry.wallet; } else handleError = true;
       }
-      outRows.push({ rank: i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, trace: r.trace ?? null });
+      outRows.push({ rank: i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), trace: r.trace ?? null });
     }
-    return json({ comp: c.id, at, closesAt: c.closesAt, skipped, rows: outRows }, 200, origin);
+    return json({ comp: c.id, at, closesAt: c.closesAt, skipped, ...(truncated ? { truncated } : {}), rows: outRows }, 200, origin);
   }
 
-  if (path === '/comp/entries' && (req.method === 'GET' || req.method === 'DELETE')) {
-    const names = await listAll(kv, entryPrefix(c));
-    if (req.method === 'GET') {
-      const entries = [];
-      for (const n of names) { const e = await kv.get(n, 'json'); if (e) entries.push(e); }
-      return json({ count: entries.length, entries }, 200, origin);
-    }
-    for (const n of names) await kv.delete(n);
-    await kv.delete(countKey(c));
+  if (path === '/comp/entries' && req.method === 'GET') {
+    const cursor = url.searchParams.get('cursor');
+    const page = await kv.list({ prefix: entryPrefix(c), limit: PAGE, ...(cursor ? { cursor } : {}) });
+    const entries = [];
+    for (const k of page.keys) { const e = await kv.get(k.name, 'json'); if (e) entries.push(e); }
+    return json({ count: Number(await kv.get(countKey(c))) || 0, entries, cursor: page.list_complete ? null : page.cursor }, 200, origin);
+  }
+
+  if (path === '/comp/entries' && req.method === 'DELETE') {
+    const page = await kv.list({ prefix: entryPrefix(c), limit: PAGE });
+    for (const k of page.keys) await kv.delete(k.name);
+    if (page.keys.length) return json({ removed: page.keys.length, done: false }, 200, origin);
+    await kv.delete(countKey(c)); // only once no entries are left
     await kv.delete(snapshotKey(c));
-    return json({ removed: names.length }, 200, origin);
+    return json({ removed: 0, done: true }, 200, origin);
   }
 
   if (req.method === 'POST' && path === '/comp/snapshot') {
-    return json(await takeSnapshot(env, now, { force: url.searchParams.get('force') === '1' }), 200, origin);
+    const force = url.searchParams.get('force') === '1';
+    if (force && now >= c.expiresAt) return json({ error: 'expired' }, 400, origin);
+    return json(await takeSnapshot(env, now, { force }), 200, origin);
   }
   return json({ error: 'not_found' }, 404, origin);
 }
@@ -228,7 +229,12 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV, c = COMP;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
-  if (ADMIN_PATHS.has(url.pathname)) return adminApi(req, env, url, { now, fetchFn, handleMs }, origin);
+  if (ADMIN_PATHS.has(url.pathname)) {
+    try { return await adminApi(req, env, url, { now, fetchFn, handleMs }, origin); } catch (e) {
+      if (e?.message === BOARD_BUSY) return json({ error: BOARD_BUSY }, 503, origin);
+      throw e;
+    }
+  }
   const isEnter = req.method === 'POST' && url.pathname === '/comp/enter';
   const isEntered = req.method === 'GET' && url.pathname === '/comp/entered';
   if (!isEnter && !isEntered) return json({ error: 'not_found' }, 404, origin);

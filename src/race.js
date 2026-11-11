@@ -12,7 +12,7 @@
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
 import { raceTrack, RACE_MAX_MS } from './race-tracks.js';
-import { compFor, dkOf } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
+import { compFor, dkOf, takeSnapshot } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
 import { safeEqual } from './telegram.js';
 import { newId } from './paper.js';
 import { boardsOn, remoteBoards, BOARD_BUSY } from './boards.js';
@@ -341,6 +341,9 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       p.entry.ipk = p.entry.device ? await hashHex(`race:board:${ip}:${p.entry.device}`) : p.entry.ak; // the player: address and device
     }
     if (compFor(p.entry.track)) { p.entry.lock = true; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
+    if (compFor(p.entry.track) && now >= compFor(p.entry.track).closesAt) { // the prize board is the board at the close: freeze it before this lap can replace a pre-close row
+      try { await takeSnapshot(env, now, { reads: 25 }); } catch (e) { console.log('comp snapshot failed', e?.message); }
+    }
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
     if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken
       console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));
