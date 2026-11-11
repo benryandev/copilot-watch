@@ -4,7 +4,7 @@
 // the same merge rules (race.js addTime/removeTime, arcade.js addScore/removeScore) run one request at a time over the
 // object's own storage, and every change is mirrored to the same KV key, so KV stays current for a rollback.
 // Lives in copilot-world (wrangler.world.toml), never in copilot-watch: a DO migration must not touch the alerts.
-import { addTime, removeTime } from './race.js';
+import { addTime, removeTime, frozenKey } from './race.js';
 import { addScore, removeScore } from './arcade.js';
 
 const SEEDED = 'board:seeded';
@@ -17,6 +17,7 @@ export const kvOver = storage => ({
     return type === 'json' ? JSON.parse(v) : v;
   },
   put: (k, v) => storage.put(k, String(v)),
+  delete: k => storage.delete(k),
 });
 
 const raceKey = track => `race:top:${track}`, arcadeKey = game => `arcade:top:${game}`;
@@ -24,6 +25,9 @@ const raceKey = track => `race:top:${track}`, arcadeKey = game => `arcade:top:${
 const OPS = {
   read: async (kv, key) => (await kv.get(key, 'json')) || [],
   raceAdd: (kv, key, { entry, now }) => raceKey(entry?.track) === key ? addTime(kv, entry, now) : null,
+  // The rows frozen at the close live in this object's storage only (no KV mirror): a read changes nothing, so it triggers none
+  raceFrozen: async (kv, key, { track }) => raceKey(track) === key ? { frozen: await kv.get(frozenKey(track), 'json') } : null,
+  raceUnfreeze: async (kv, key, { track }) => raceKey(track) === key ? (await kv.delete(frozenKey(track)), { ok: true }) : null,
   raceRemove: async (kv, key, { track, id, name }) => raceKey(track) === key ? { removed: await removeTime(kv, track, { id, name }) } : null,
   arcadeAdd: (kv, key, { entry, now }) => arcadeKey(entry?.game) === key ? addScore(kv, entry, now) : null,
   arcadeRemove: async (kv, key, { game, id, name }) => arcadeKey(game) === key ? { removed: await removeScore(kv, game, { id, name }) } : null,

@@ -26,7 +26,7 @@ head_sampling_rate = 1
 invocation_logs = false
 
 [triggers]
-crons = ["*/2 * * * *", "0 22 * * *", "0 0 24 12 *"]
+crons = ["*/2 * * * *", "0 22 * * *"]
 
 [vars]
 # Leaderboards go through their one writer in copilot-world (src/boards.js, README "Leaderboard writer"). Remove to fall

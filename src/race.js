@@ -12,7 +12,7 @@
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
 import { raceTrack, RACE_MAX_MS } from './race-tracks.js';
-import { compFor, dkOf, takeSnapshot } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
+import { compFor, dkOf } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
 import { safeEqual } from './telegram.js';
 import { newId } from './paper.js';
 import { boardsOn, remoteBoards, BOARD_BUSY } from './boards.js';
@@ -160,6 +160,8 @@ export function parseTime(body, lookup = raceTrack) {
 export const boardKey = track => `race:top:${track}`;
 const order = (a, b) => a.ms - b.ms || a.at - b.at;
 const pub = rows => rows.slice(0, RACE_SHOW).map(({ name, ms, at }) => ({ name, ms, at }));
+/** Where the competition's track keeps the board as it stood at the close (written by addTime, the board's one writer, on the first add at or after entry.closeAt). */
+export const frozenKey = track => 'race:frozen:' + track;
 export const getBoard = async (kv, track) => (await kv.get(boardKey(track), 'json')) || [];
 
 /** Add a validated entry: one row per name and one per player (entry.ipk, a hash of the poster's address and device token),
@@ -171,6 +173,10 @@ export const getBoard = async (kv, track) => (await kv.get(boardKey(track), 'jso
  *  Returns {rank (1-based or null), best, rows, error?}. */
 export async function addTime(kv, entry, now = Date.now()) {
   const rows = await getBoard(kv, entry.track);
+  // The competition's track: the first add at or after the close keeps a copy of the rows posted before it, whether or not this lap changes the board
+  if (entry.closeAt && now >= entry.closeAt && (await kv.get(frozenKey(entry.track))) === null) {
+    await kv.put(frozenKey(entry.track), JSON.stringify(rows.filter(r => r.at < entry.closeAt)), entry.frozenExp ? { expiration: entry.frozenExp } : undefined);
+  }
   const same = r => r.key === entry.key || (entry.ipk && r.ipk === entry.ipk) || (entry.dk && r.dk === entry.dk);
   // On the competition's track a name belongs to the device that first posted under it (a row with no dk has nothing to protect)
   if (entry.lock && rows.some(r => r.key === entry.key && r.dk && r.dk !== entry.dk)) return { rank: null, best: false, rows, error: 'name_taken' };
@@ -285,6 +291,9 @@ function announceRecord(env, rec, waitUntil) {
 
 // The boards' writer when it is on (boards.js), else KV
 export const readBoard = (env, track) => (boardsOn(env) ? remoteBoards(env).read(boardKey(track)) : getBoard(env.KV, track));
+/** The rows frozen at the close, or null when nobody has posted since. */
+export const readFrozen = (env, track) => (boardsOn(env) ? remoteBoards(env).raceFrozen(track) : env.KV.get(frozenKey(track), 'json'));
+export const dropFrozen = (env, track) => (boardsOn(env) ? remoteBoards(env).raceUnfreeze(track) : env.KV.delete(frozenKey(track)));
 
 export async function handleRaceApi(req, env, opts = {}) {
   try { return await raceApi(req, env, opts); } catch (e) {
@@ -340,10 +349,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       p.entry.ak = await hashHex(`race:board:${ip}`); // the address (rows from before tokens carry this very hash as ipk)
       p.entry.ipk = p.entry.device ? await hashHex(`race:board:${ip}:${p.entry.device}`) : p.entry.ak; // the player: address and device
     }
-    if (compFor(p.entry.track)) { p.entry.lock = true; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
-    if (compFor(p.entry.track) && now >= compFor(p.entry.track).closesAt) { // the prize board is the board at the close: freeze it before this lap can replace a pre-close row
-      try { await takeSnapshot(env, now); } catch (e) { console.log('comp snapshot failed', e?.message); }
-    }
+    if (compFor(p.entry.track)) { p.entry.lock = true; p.entry.closeAt = compFor(p.entry.track).closesAt; p.entry.frozenExp = compFor(p.entry.track).expiresAt / 1000; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
     if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken
       console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));

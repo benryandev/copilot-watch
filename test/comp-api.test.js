@@ -282,8 +282,7 @@ test('no response carries dk, and only the confirm answer carries a wallet or ha
 });
 
 // ---- Task 4: standings, snapshot, deletion ----
-import { takeSnapshot } from '../src/comp.js';
-import { boardKey, RACE_ADMIN_HEADER } from '../src/race.js';
+import { boardKey, frozenKey, RACE_ADMIN_HEADER } from '../src/race.js';
 
 const ADMIN = 'adm-tok';
 const aenv = () => ({ KV: memKV(), RACE_ADMIN_TOKEN: ADMIN });
@@ -296,7 +295,7 @@ const putBoard = (e, rows) => e.KV.put(boardKey(COMP.track), JSON.stringify(rows
 
 test('admin routes answer 403 admin without the header, and work on a closed track', async () => {
   const e = aenv();
-  for (const [m, p] of [['GET', 'standings'], ['GET', 'entries'], ['DELETE', 'entries'], ['POST', 'snapshot']]) {
+  for (const [m, p] of [['GET', 'standings'], ['GET', 'entries'], ['DELETE', 'entries']]) {
     const r = await adm(e, m, `/comp/${p}?comp=${COMP.id}`, { admin: false });
     assert.equal(r.status, 403, p); assert.equal(await err(r), 'admin');
   }
@@ -343,64 +342,10 @@ test('handleMoved is true only when the handle resolves elsewhere; a failed look
   assert.deepEqual(rowsOut.map(x => [x.handleNow, x.handleMoved]), [[FIX.benryan, false], [FIX.snek, true], [null, false]]);
 });
 
-test('snapshot freezes rows; a faster lap afterwards is absent, a corrected wallet shows', async () => {
-  const e = aenv();
-  await putBoard(e, [await row(1, 30000, dev(1)), await row(2, 31000, dev(2))]);
-  await seedEntry(e, dev(1), { wallet: FIX.benryan }); await seedEntry(e, dev(2));
-  const at = COMP.closesAt + 1000;
-  assert.deepEqual(await takeSnapshot(e, at), { rows: 2, stored: true });
-  await putBoard(e, [await row(9, 20000, dev(9)), await row(1, 30000, dev(1)), await row(2, 31000, dev(2))]);
-  await seedEntry(e, dev(9));
-  await seedEntry(e, dev(1), { wallet: FIX.snek }); // corrected
-  const body = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`)).json();
-  assert.deepEqual(body.rows.map(x => x.name), ['P1', 'P2']);
-  assert.equal(body.rows[0].entry.wallet, FIX.snek); assert.equal(body.at, at);
-  const live = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`)).json();
-  assert.equal(live.rows[0].name, 'P9');
-});
-
-test('snapshot window, no overwrite, force, and expiry', async () => {
-  const e = aenv();
-  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
-  assert.deepEqual(await takeSnapshot(e, COMP.closesAt - 1), { rows: 0, stored: false });
-  assert.deepEqual(await takeSnapshot(e, COMP.closesAt + 365 * 86400000), { rows: 0, stored: false }); // a year late
-  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null);
-  assert.deepEqual(await takeSnapshot(e, COMP.closesAt), { rows: 1, stored: true });
-  assert.equal(e.KV.m.get(`comp:${COMP.id}:snapshot`).expiresAt, COMP.expiresAt / 1000);
-  const first = await e.KV.get(`comp:${COMP.id}:snapshot`);
-  await putBoard(e, [await row(2, 29000, dev(2)), await row(1, 30000, dev(1))]); await seedEntry(e, dev(2));
-  assert.equal((await takeSnapshot(e, COMP.closesAt + 5)).stored, false);
-  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), first);
-  assert.equal((await takeSnapshot(e, COMP.closesAt + 365 * 86400000, { force: true })).rows, 2);
-  const snap = JSON.parse(await e.KV.get(`comp:${COMP.id}:snapshot`));
-  assert.ok(snap.rows[0].dk && snap.rows[0].trace && snap.rows[0].splits);
-});
-
-test('POST /comp/snapshot obeys the window unless force=1', async () => {
-  const e = aenv();
-  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
-  const post = (q, now) => handleCompApi(areq('POST', `/comp/snapshot?comp=${COMP.id}${q}`), e, { now, lookup });
-  assert.deepEqual(await (await post('', NOW)).json(), { rows: 0, stored: false });
-  assert.equal((await (await post('&force=1', NOW)).json()).rows, 1);
-  assert.equal((await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`)).json()).rows.length, 1);
-});
-
-test('snapshot=1 with no snapshot answers 404 no_snapshot', async () => {
-  const r = await adm(aenv(), 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`);
-  assert.equal(r.status, 404); assert.equal(await err(r), 'no_snapshot');
-});
-
-test('scheduled routes the new cron to the snapshot and leaves the others alone', async () => {
-  const e = aenv();
-  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
-  const jobs = [];
-  const realNow = Date.now; Date.now = () => COMP.closesAt + 60000;
-  try { await handler.scheduled({ cron: '0 0 24 12 *' }, e, { waitUntil: p => jobs.push(p) }); await Promise.all(jobs); } finally { Date.now = realNow; }
-  assert.ok(await e.KV.get(`comp:${COMP.id}:snapshot`));
-});
-
 // ---- Task 4 fix round 1 ----
 import { handleRaceApi, getBoard } from '../src/race.js';
+import { Boards } from '../src/boards-do.js';
+import worldWorker from '../src/world-worker.js';
 import { RACE_TRACKS } from '../src/race-tracks.js';
 
 const lapOf = (T, track, name, ms, over = {}) => {
@@ -412,45 +357,6 @@ const lapOf = (T, track, name, ms, over = {}) => {
 const E1 = all['enzo-v1'];
 let ipn = 0;
 const rpost = (e, body, now) => handleRaceApi(new Request('https://w/race/time', { method: 'POST', headers: { origin: O, 'content-type': 'application/json', 'cf-connecting-ip': '7.7.' + (ipn >> 8) + '.' + (ipn++ & 255) }, body: JSON.stringify(body) }), e, { now, lookup });
-
-test('a lap posted just after the close cannot replace the pre-close row in the snapshot', async () => {
-  const e = aenv();
-  await seedEntry(e, DEV2); await seedEntry(e, DEV);
-  assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Bee', 47200, { device: DEV2 }), COMP.closesAt - 60000)).status, 200);
-  assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Bee', 46000, { device: DEV2 }), COMP.closesAt + 500)).status, 200);
-  const snap = JSON.parse(await e.KV.get(`comp:${COMP.id}:snapshot`));
-  assert.deepEqual(snap.rows.map(r => [r.name, r.ms]), [['Bee', 47200]]);
-  assert.equal((await getBoard(e.KV, 'enzo-v1'))[0].ms, 46000);
-});
-
-test('rows at or after closesAt are left out of the snapshot and not counted skipped; one just before is in', async () => {
-  const e = aenv();
-  await putBoard(e, [await row(1, 30000, dev(1), { at: COMP.closesAt }), await row(2, 31000, dev(2), { at: COMP.closesAt - 1 })]);
-  await seedEntry(e, dev(1)); await seedEntry(e, dev(2));
-  await takeSnapshot(e, COMP.closesAt + 10);
-  const snap = JSON.parse(await e.KV.get(`comp:${COMP.id}:snapshot`));
-  assert.deepEqual(snap.rows.map(r => r.name), ['P2']);
-});
-
-test('a post on lagoon-v2 after the close takes no snapshot and reads no comp key; a snapshot present costs one get', async () => {
-  const e = aenv();
-  const LT = RACE_TRACKS['lagoon-v2'];
-  const r = await rpost(e, lapOf(LT, 'lagoon-v2', 'Ana', 60000), COMP.closesAt + 500);
-  assert.equal(r.status, 200);
-  assert.ok(!e.KV.log.some(([, k]) => k.startsWith('comp:')), JSON.stringify(e.KV.log));
-  await e.KV.put(`comp:${COMP.id}:snapshot`, '{"at":1,"rows":[]}');
-  e.KV.log.length = 0;
-  await rpost(e, lapOf(E1, 'enzo-v1', 'Cee', 47200, { device: DEV }), COMP.closesAt + 900);
-  assert.equal(e.KV.log.filter(([, k]) => k.startsWith('comp:')).length, 1);
-});
-
-test('a failing snapshot does not fail the post', async () => {
-  const e = aenv();
-  const orig = e.KV.get;
-  e.KV.get = async (k, ...a) => { if (k === `comp:${COMP.id}:snapshot`) throw new Error('kv down'); return orig(k, ...a); };
-  const r = await rpost(e, lapOf(E1, 'enzo-v1', 'Cee', 47200, { device: DEV }), COMP.closesAt + 900);
-  assert.equal(r.status, 200);
-});
 
 test('standings stay inside 40 KV operations with a 100-row board; truncated when the walk runs out', async () => {
   const e = aenv();
@@ -470,7 +376,7 @@ test('entries page at 35 with a cursor, count is the stored counter; delete remo
   for (let n = 1; n <= 1200; n++) await seedEntry(e, dev(n), { name: 'E' + n });
   await e.KV.put(countKey(COMP), '1200');
   await putBoard(e, [await row(1, 30000, dev(1))]);
-  await takeSnapshot(e, COMP.closesAt + 1);
+  await e.KV.put(frozenKey(COMP.track), '[]');
   await e.KV.put(`comp:${COMP.id}:rate:2026-11-20:x`, '3');
   let cursor = null, seen = 0, pages = 0;
   do {
@@ -488,21 +394,12 @@ test('entries page at 35 with a cursor, count is the stored counter; delete remo
     d = await (await adm(e, 'DELETE', `/comp/entries?comp=${COMP.id}`)).json();
     assert.ok(e.KV.ops <= 40, 'ops ' + e.KV.ops);
     removed += d.removed; calls++;
-    if (!d.done) { assert.ok(d.removed <= 35); assert.notEqual(await e.KV.get(countKey(COMP)), null); assert.notEqual(await e.KV.get(`comp:${COMP.id}:snapshot`), null); }
+    if (!d.done) { assert.ok(d.removed <= 35); assert.notEqual(await e.KV.get(countKey(COMP)), null); assert.notEqual(await e.KV.get(frozenKey(COMP.track)), null); }
   } while (!d.done);
   assert.equal(removed, 1200); assert.equal(calls, Math.ceil(1200 / 35) + 1);
-  assert.equal(await e.KV.get(countKey(COMP)), null); assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null);
+  assert.equal(await e.KV.get(countKey(COMP)), null); assert.equal(await e.KV.get(frozenKey(COMP.track)), null);
   assert.equal(await e.KV.get(`comp:${COMP.id}:rate:2026-11-20:x`), '3');
   assert.deepEqual(await (await adm(e, 'DELETE', `/comp/entries?comp=${COMP.id}`)).json(), { removed: 0, done: true }); // again is safe
-});
-
-test('board_busy on an admin route answers 503 board_busy', async () => {
-  const e = { ...aenv(), BOARD_WRITER: 'do', WORLD: { fetch: async () => new Response('x', { status: 500 }) } };
-  for (const [m, p] of [['GET', 'standings'], ['POST', 'snapshot&force=1']]) {
-    const r = await adm(e, m, `/comp/${p.includes('&') ? p.replace('&', `?comp=${COMP.id}&`) : p + `?comp=${COMP.id}`}`);
-    assert.equal(r.status, 503, p); assert.equal(await err(r), 'board_busy');
-  }
-  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null); // a failed board read leaves no snapshot
 });
 
 test('standings flag handleError when the lookup failed', async () => {
@@ -514,35 +411,95 @@ test('standings flag handleError when the lookup failed', async () => {
   assert.ok(!out[1].handleError);
 });
 
-test('force snapshot after expiresAt answers 400 expired and stores nothing', async () => {
+
+// ---- Task 4 fix round 3: the board's writer keeps the board as it stood at the close ----
+function fakeCtx() {
+  const m = new Map(); let chain = Promise.resolve();
+  return { m, storage: { get: async k => m.get(k), put: async (k, v) => { m.set(k, v); }, delete: async k => m.delete(k), deleteAll: async () => m.clear() }, blockConcurrencyWhile: fn => (chain = chain.then(fn, fn)) };
+}
+function doEnv() {
+  const KV = memKV(), objects = new Map();
+  const BOARDS = { idFromName: n => n, get: id => { if (!objects.has(id)) objects.set(id, new Boards(fakeCtx(), { KV })); return objects.get(id); } };
+  const worldEnv = { KV, BOARDS, RACE_ADMIN_TOKEN: ADMIN };
+  return { KV, objects, RACE_ADMIN_TOKEN: ADMIN, BOARD_WRITER: 'do', WORLD: { fetch: async (url, init) => { const r = url instanceof Request ? url : new Request(url, init); return worldWorker.fetch(r, worldEnv); } } };
+}
+const frozenOf = async e => (e.objects ? [...e.objects.values()][0].ctx.storage.get(frozenKey(COMP.track)) : e.KV.get(frozenKey(COMP.track)));
+const standings = async (e, q = '') => (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}${q}`, { now: COMP.closesAt + 3600000 })).json();
+const admAt = (e, method, path, now) => handleCompApi(areq(method, path), e, { now, lookup });
+
+for (const [label, mk] of [['KV path', aenv], ['Durable Object path', doEnv]]) {
+  test(`${label}: a post-close lap cannot hide the pre-close board; snapshot=1 ranks the pre-close laps from the frozen rows`, async () => {
+    const e = mk();
+    const EX = 'e'.repeat(32), WHY = 'f'.repeat(32);
+    await seedEntry(e, EX); await seedEntry(e, WHY);
+    assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Ex', 47200, { device: EX }), COMP.closesAt - 60000)).status, 200);
+    assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Why', 47500, { device: WHY }), COMP.closesAt - 50000)).status, 200);
+    assert.ok(!(await frozenOf(e)));
+    assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Ex', 46000, { device: EX }), COMP.closesAt + 500)).status, 200);
+    const first = await frozenOf(e);
+    assert.ok(first);
+    assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Why', 46500, { device: WHY }), COMP.closesAt + 900)).status, 200);
+    assert.equal(await frozenOf(e), first, 'the second post leaves the frozen rows untouched');
+    const snap = await standings(e, '&snapshot=1');
+    assert.equal(snap.source, 'frozen');
+    assert.deepEqual(snap.rows.map(r => [r.rank, r.name, r.ms]), [[1, 'Ex', 47200], [2, 'Why', 47500]]);
+    const text = JSON.stringify(snap);
+    for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', await dkOf(EX)]) assert.ok(!text.includes(k), k);
+    assert.deepEqual((await standings(e)).rows.map(r => [r.name, r.ms]), [['Ex', 46000], ['Why', 46500]]); // the live board moved on
+  });
+
+  test(`${label}: a slower post-close lap that changes nothing still freezes`, async () => {
+    const e = mk();
+    await seedEntry(e, DEV);
+    await rpost(e, lapOf(E1, 'enzo-v1', 'Cee', 46000, { device: DEV }), COMP.closesAt - 60000);
+    assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Cee', 48000, { device: DEV }), COMP.closesAt + 10)).status, 200);
+    assert.deepEqual(JSON.parse(await frozenOf(e)).map(r => r.ms), [46000]);
+  });
+
+  test(`${label}: the last delete call unfreezes`, async () => {
+    const e = mk();
+    await seedEntry(e, DEV);
+    await rpost(e, lapOf(E1, 'enzo-v1', 'Cee', 46000, { device: DEV }), COMP.closesAt + 10);
+    assert.ok(await frozenOf(e));
+    assert.equal((await (await adm(e, 'DELETE', `/comp/entries?comp=${COMP.id}`)).json()).done, false);
+    assert.ok(await frozenOf(e));
+    assert.equal((await (await adm(e, 'DELETE', `/comp/entries?comp=${COMP.id}`)).json()).done, true);
+    assert.ok(!(await frozenOf(e)));
+  });
+}
+
+test('with no post since the close, snapshot=1 uses the live board without rows at or after the close; before the close it is 400', async () => {
   const e = aenv();
-  const r = await handleCompApi(areq('POST', `/comp/snapshot?comp=${COMP.id}&force=1`), e, { now: COMP.expiresAt, lookup });
-  assert.equal(r.status, 400); assert.equal(await err(r), 'expired');
-  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null);
+  await putBoard(e, [await row(1, 30000, dev(1), { at: COMP.closesAt }), await row(2, 31000, dev(2), { at: COMP.closesAt - 1 })]);
+  await seedEntry(e, dev(1)); await seedEntry(e, dev(2));
+  const b = await (await admAt(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`, COMP.closesAt + 5)).json();
+  assert.equal(b.source, 'live'); assert.deepEqual(b.rows.map(r => r.name), ['P2']);
+  const early = await admAt(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`, COMP.closesAt - 1);
+  assert.equal(early.status, 400); assert.equal(await err(early), 'not_closed');
 });
 
-test('the other crons do not touch the snapshot', async () => {
-  for (const cron of ['*/2 * * * *', '0 22 * * *']) {
-    const e = aenv(); let called = 0;
-    await handler.scheduled({ cron }, e, { waitUntil: p => { called++; Promise.resolve(p).catch(() => {}); } });
-    assert.equal(called, 1, cron);
-    assert.ok(!e.KV.log.some(([, k]) => k.includes('snapshot')), cron);
+test('Raceway and Lagoon posts read and write no frozen key at any time', async () => {
+  const e = aenv();
+  for (const [track, T, at] of [['lagoon-v2', RACE_TRACKS['lagoon-v2'], COMP.closesAt + 500], ['lagoon-v2', RACE_TRACKS['lagoon-v2'], COMP.closesAt - 500], ['realfi-v1', RACE_TRACKS['realfi-v1'], COMP.closesAt + 500]]) {
+    assert.equal((await rpost(e, lapOf(T, track, 'Ana' + at, track === 'lagoon-v2' ? 60000 : 50000), at)).status, 200);
   }
+  assert.ok(!e.KV.log.some(([, k]) => k.includes('frozen') || k.startsWith('comp:')), JSON.stringify(e.KV.log.filter(([, k]) => k.includes('frozen'))));
 });
 
-test('the snapshot holds the whole board, reads no entries, and standings continue past the read limit with from and found', async () => {
+test('a truncated answer carries next and nextFound; the frozen board pages the same way', async () => {
   const e = aenv();
-  const rows = [...await Promise.all(Array.from({ length: 60 }, (_, i) => row(i + 1, 30000 + i, dev(i + 1)))), ...await Promise.all(Array.from({ length: 5 }, (_, i) => row(61 + i, 31000 + i, dev(61 + i))))];
-  await putBoard(e, rows);
-  for (let n = 61; n <= 65; n++) await seedEntry(e, dev(n));
-  e.KV.log.length = 0;
-  assert.deepEqual(await takeSnapshot(e, COMP.closesAt + 1), { rows: 65, stored: true });
-  assert.ok(!e.KV.log.some(([, k]) => k.includes(':entry:')));
-  for (const q of ['', '&snapshot=1']) {
-    const one = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}${q}`)).json();
-    assert.equal(one.truncated, true); assert.equal(one.next, 35); assert.equal(one.rows.length, 0); assert.equal(one.skipped, 35);
-    const two = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}${q}&from=${one.next}&found=0`)).json();
-    assert.ok(!two.truncated); assert.equal(two.skipped, 25);
-    assert.deepEqual(two.rows.map(r => [r.rank, r.name]), [[1, 'P61'], [2, 'P62'], [3, 'P63'], [4, 'P64'], [5, 'P65']]);
-  }
+  await e.KV.put(frozenKey(COMP.track), JSON.stringify([...await Promise.all(Array.from({ length: 40 }, (_, i) => row(i + 1, 30000 + i, dev(i + 1)))), ...await Promise.all([41, 42].map(n => row(n, 31000 + n, dev(n))))]));
+  for (const n of [41, 42]) await seedEntry(e, dev(n));
+  const one = await (await admAt(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`, COMP.closesAt + 5)).json();
+  assert.equal(one.truncated, true); assert.equal(one.next, 35); assert.equal(one.nextFound, 0); assert.equal(one.source, 'frozen');
+  const two = await (await admAt(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1&from=${one.next}&found=${one.nextFound}`, COMP.closesAt + 5)).json();
+  assert.deepEqual(two.rows.map(r => [r.rank, r.name]), [[1, 'P41'], [2, 'P42']]);
+});
+
+test('the snapshot route and the snapshot cron are gone', async () => {
+  const e = aenv();
+  assert.equal((await adm(e, 'POST', `/comp/snapshot?comp=${COMP.id}&force=1`)).status, 404);
+  const jobs = [];
+  await handler.scheduled({ cron: '0 0 24 12 *' }, { KV: memKV() }, { waitUntil: p => { jobs.push(p); Promise.resolve(p).catch(() => {}); } });
+  assert.equal(jobs.length, 1); // goes to the poll like any unknown cron; no snapshot code remains
 });

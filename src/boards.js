@@ -23,6 +23,8 @@ export function remoteBoards(env) {
   return {
     read: key => op('read', key, {}),
     raceAdd: (entry, now) => op('raceAdd', `race:top:${entry.track}`, { entry, now }),
+    raceFrozen: async track => (await op('raceFrozen', `race:top:${track}`, { track })).frozen,
+    raceUnfreeze: async track => { await op('raceUnfreeze', `race:top:${track}`, { track }); },
     raceRemove: async (track, q) => (await op('raceRemove', `race:top:${track}`, { track, ...q })).removed,
     arcadeAdd: (entry, now) => op('arcadeAdd', `arcade:top:${entry.game}`, { entry, now }),
     arcadeRemove: async (game, q) => (await op('arcadeRemove', `arcade:top:${game}`, { game, ...q })).removed,

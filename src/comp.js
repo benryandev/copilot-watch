@@ -1,5 +1,5 @@
 // The Circuito Enzo lap-time competition: its fixed values, and the pure parsing of an entry.
-import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, isAdmin } from './race.js';
+import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, readFrozen, dropFrozen, isAdmin } from './race.js';
 import { raceTrack } from './race-tracks.js';
 import { BOARD_BUSY } from './boards.js';
 
@@ -8,7 +8,7 @@ export const COMP = Object.freeze({
   track: 'enzo-v1',
   closesAt: Date.parse('2026-12-24T00:00:00Z'), // new entries stop
   payAt: Date.parse('2026-12-25T00:00:00Z'), // corrections stop
-  expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries and snapshot expire
+  expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries and the frozen board expire
   top: 5,
   maxEntries: 5000,
   savesPerDay: 10, // stored saves per network per day
@@ -132,10 +132,9 @@ export function netOf(ip) {
   return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':');
 }
 
-// ---- the organiser's side: standings, the snapshot, deletion ----
+// ---- the organiser's side: standings, deletion ----
 // Every request here stays inside 40 KV operations, so it works whatever the plan's per-request limit is.
 
-export const snapshotKey = c => 'comp:' + c.id + ':snapshot';
 const entryPrefix = c => 'comp:' + c.id + ':entry:';
 const PAGE = 35; // entry reads, entry deletes or entries listed in one request
 
@@ -156,16 +155,6 @@ async function joinRows(env, c, rows, { need, from = 0, reads = PAGE }) {
   return { out, skipped, next: null };
 }
 
-/** Store the whole board as it stood at the close: every row posted before closesAt, in board order, as stored. No entries are read (they cannot be created after the close, so eligibility is decided when the standings are read). Only within 24 h after the close, and never over an existing snapshot, unless forced. */
-export async function takeSnapshot(env, now, { force = false } = {}) {
-  const c = COMP;
-  if (!force && !(now >= c.closesAt && now < c.closesAt + 86400000)) return { rows: 0, stored: false };
-  if (!force && (await env.KV.get(snapshotKey(c))) !== null) return { rows: 0, stored: false };
-  const rows = (await readBoard(env, c.track)).filter(r => r.at < c.closesAt);
-  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, rows }), { expiration: c.expiresAt / 1000 });
-  return { rows: rows.length, stored: true };
-}
-
 async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const c = COMP, kv = env.KV;
   if (!isAdmin(req, env)) return json({ error: 'admin' }, 403, origin);
@@ -173,18 +162,23 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/comp/standings') {
-    // Standings walk the board (or the snapshot) in order, joining entries, until COMP.top are eligible or 35 entry reads are spent.
-    // On the read limit they answer truncated: true and next: the index of the first row not walked. Call again with ?from=<next>&found=<eligible so far>:
-    // ranks continue from found + 1, eligibleBefore echoes found, and skipped counts only the rows walked in this call.
+    // Standings walk the board in order, joining entries, until COMP.top are eligible or 35 entry reads are spent.
+    // On the read limit they answer truncated: true, next (the index of the first row not walked) and nextFound (the eligible rows so far).
+    // Call again with ?from=<next>&found=<nextFound>: ranks continue from found + 1, eligibleBefore echoes found, skipped counts only the rows walked in this call.
+    // The live board changes while laps arrive, so paging it is unreliable; page snapshot=1, which is the board as it stood at the close:
+    // the rows the board's writer froze on the first post at or after the close (source 'frozen'), or, when nobody has posted since, the live board
+    // without rows posted at or after the close (source 'live'). Before the close snapshot=1 answers 400 not_closed.
     const num = k => Math.max(0, Number.parseInt(url.searchParams.get(k), 10) || 0);
     const from = num('from'), found = num('found');
-    let source, at = now;
+    let source, sourceName = 'live';
     if (url.searchParams.get('snapshot') === '1') {
-      const snap = await kv.get(snapshotKey(c), 'json');
-      if (!snap) return json({ error: 'no_snapshot' }, 404, origin);
-      source = snap.rows; at = snap.at;
+      if (now < c.closesAt) return json({ error: 'not_closed' }, 400, origin);
+      const frozen = await readFrozen(env, c.track);
+      if (frozen) { source = frozen; sourceName = 'frozen'; } else source = (await readBoard(env, c.track)).filter(r => r.at < c.closesAt);
     } else source = await readBoard(env, c.track);
+    const at = now;
     const j = await joinRows(env, c, source, { need: Math.max(0, c.top - found), from });
+    const snap = url.searchParams.get('snapshot') === '1';
     const rows = j.out, skipped = j.skipped, truncated = j.next !== null;
     const outRows = [];
     for (const [i, { row: r, entry }] of rows.entries()) {
@@ -195,7 +189,7 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
       }
       outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), trace: r.trace ?? null });
     }
-    return json({ comp: c.id, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(truncated ? { truncated, next: j.next } : {}), rows: outRows }, 200, origin);
+    return json({ comp: c.id, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows }, 200, origin);
   }
 
   if (path === '/comp/entries' && req.method === 'GET') {
@@ -211,19 +205,14 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
     for (const k of page.keys) await kv.delete(k.name);
     if (page.keys.length) return json({ removed: page.keys.length, done: false }, 200, origin);
     await kv.delete(countKey(c)); // only once no entries are left
-    await kv.delete(snapshotKey(c));
+    await dropFrozen(env, c.track);
     return json({ removed: 0, done: true }, 200, origin);
   }
 
-  if (req.method === 'POST' && path === '/comp/snapshot') {
-    const force = url.searchParams.get('force') === '1';
-    if (force && now >= c.expiresAt) return json({ error: 'expired' }, 400, origin);
-    return json(await takeSnapshot(env, now, { force }), 200, origin);
-  }
   return json({ error: 'not_found' }, 404, origin);
 }
 
-const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/snapshot']);
+const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries']);
 
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
 

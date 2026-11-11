@@ -5,7 +5,7 @@ import { poll } from './poll.js';
 import { handlePaperApi } from './paper.js';
 import { dailyPaper } from './paper-daily.js';
 import { handleRaceApi } from './race.js';
-import { handleCompApi, takeSnapshot } from './comp.js';
+import { handleCompApi } from './comp.js';
 import { handleSubmitApi } from './submit.js';
 import { handleArcadeApi } from './arcade.js';
 
@@ -23,8 +23,5 @@ export default {
     if (pathname === '/') return new Response('Copilot Watch: Telegram and Discord alerts for Strike copy traders. https://t.me/CopilotWatchBot', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     return new Response('Not found', { status: 404 });
   },
-  async scheduled(e, env, ctx) {
-    if (e.cron === '0 0 24 12 *') return void ctx.waitUntil(takeSnapshot(env, Date.now())); // the competition's close; takeSnapshot checks the window
-    ctx.waitUntil(e.cron === '0 22 * * *' ? dailyPaper(env) : poll(env));
-  },
+  async scheduled(e, env, ctx) { ctx.waitUntil(e.cron === '0 22 * * *' ? dailyPaper(env) : poll(env)); },
 };
