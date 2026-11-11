@@ -342,7 +342,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
     }
     if (compFor(p.entry.track)) { p.entry.lock = true; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
     if (compFor(p.entry.track) && now >= compFor(p.entry.track).closesAt) { // the prize board is the board at the close: freeze it before this lap can replace a pre-close row
-      try { await takeSnapshot(env, now, { reads: 25 }); } catch (e) { console.log('comp snapshot failed', e?.message); }
+      try { await takeSnapshot(env, now); } catch (e) { console.log('comp snapshot failed', e?.message); }
     }
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
     if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken

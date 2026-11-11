@@ -429,7 +429,7 @@ test('rows at or after closesAt are left out of the snapshot and not counted ski
   await seedEntry(e, dev(1)); await seedEntry(e, dev(2));
   await takeSnapshot(e, COMP.closesAt + 10);
   const snap = JSON.parse(await e.KV.get(`comp:${COMP.id}:snapshot`));
-  assert.deepEqual(snap.rows.map(r => r.name), ['P2']); assert.equal(snap.skipped, 0);
+  assert.deepEqual(snap.rows.map(r => r.name), ['P2']);
 });
 
 test('a post on lagoon-v2 after the close takes no snapshot and reads no comp key; a snapshot present costs one get', async () => {
@@ -527,5 +527,22 @@ test('the other crons do not touch the snapshot', async () => {
     await handler.scheduled({ cron }, e, { waitUntil: p => { called++; Promise.resolve(p).catch(() => {}); } });
     assert.equal(called, 1, cron);
     assert.ok(!e.KV.log.some(([, k]) => k.includes('snapshot')), cron);
+  }
+});
+
+test('the snapshot holds the whole board, reads no entries, and standings continue past the read limit with from and found', async () => {
+  const e = aenv();
+  const rows = [...await Promise.all(Array.from({ length: 60 }, (_, i) => row(i + 1, 30000 + i, dev(i + 1)))), ...await Promise.all(Array.from({ length: 5 }, (_, i) => row(61 + i, 31000 + i, dev(61 + i))))];
+  await putBoard(e, rows);
+  for (let n = 61; n <= 65; n++) await seedEntry(e, dev(n));
+  e.KV.log.length = 0;
+  assert.deepEqual(await takeSnapshot(e, COMP.closesAt + 1), { rows: 65, stored: true });
+  assert.ok(!e.KV.log.some(([, k]) => k.includes(':entry:')));
+  for (const q of ['', '&snapshot=1']) {
+    const one = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}${q}`)).json();
+    assert.equal(one.truncated, true); assert.equal(one.next, 35); assert.equal(one.rows.length, 0); assert.equal(one.skipped, 35);
+    const two = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}${q}&from=${one.next}&found=0`)).json();
+    assert.ok(!two.truncated); assert.equal(two.skipped, 25);
+    assert.deepEqual(two.rows.map(r => [r.rank, r.name]), [[1, 'P61'], [2, 'P62'], [3, 'P63'], [4, 'P64'], [5, 'P65']]);
   }
 });

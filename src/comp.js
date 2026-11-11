@@ -139,30 +139,31 @@ export const snapshotKey = c => 'comp:' + c.id + ':snapshot';
 const entryPrefix = c => 'comp:' + c.id + ':entry:';
 const PAGE = 35; // entry reads, entry deletes or entries listed in one request
 
-/** Walk board rows in order until `limit` have an entry, or `reads` entry reads are spent. Rows posted at or after `before` are ignored (not counted). */
-async function eligibleRows(env, c, rows, limit, { reads = PAGE, before = Infinity } = {}) {
+/** Walk `rows` from index `from`, joining each to its entry, until `need` have one or `reads` entry reads are spent. A row with no dk costs no read.
+ *  Returns the joined rows, `skipped` (rows walked in this call that had no entry), and when it stopped on the read limit with rows left, `next`: the index of the first row not walked. */
+async function joinRows(env, c, rows, { need, from = 0, reads = PAGE }) {
   const out = [];
-  let skipped = 0, spent = 0, truncated = false;
-  for (const r of rows) {
-    if (out.length >= limit) break;
-    if (r.at >= before) continue;
+  let skipped = 0, spent = 0;
+  for (let i = from; i < rows.length; i++) {
+    if (out.length >= need) break;
+    const r = rows[i];
     if (!r.dk) { skipped++; continue; }
-    if (spent >= reads) { truncated = true; break; }
+    if (spent >= reads) return { out, skipped, next: i };
     spent++;
     const entry = await env.KV.get(entryKey(c, r.dk), 'json');
     if (entry) out.push({ row: r, entry }); else skipped++;
   }
-  return { out, skipped, truncated };
+  return { out, skipped, next: null };
 }
 
-/** Store the top eligible rows as they stood at the close (laps posted from closesAt on are ignored). Only within 24 h after the close, and never over an existing snapshot, unless forced. */
-export async function takeSnapshot(env, now, { force = false, reads = PAGE } = {}) {
+/** Store the whole board as it stood at the close: every row posted before closesAt, in board order, as stored. No entries are read (they cannot be created after the close, so eligibility is decided when the standings are read). Only within 24 h after the close, and never over an existing snapshot, unless forced. */
+export async function takeSnapshot(env, now, { force = false } = {}) {
   const c = COMP;
   if (!force && !(now >= c.closesAt && now < c.closesAt + 86400000)) return { rows: 0, stored: false };
   if (!force && (await env.KV.get(snapshotKey(c))) !== null) return { rows: 0, stored: false };
-  const { out, skipped, truncated } = await eligibleRows(env, c, await readBoard(env, c.track), c.top, { reads, before: c.closesAt });
-  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, skipped, ...(truncated ? { truncated } : {}), rows: out.map(x => x.row) }), { expiration: c.expiresAt / 1000 });
-  return { rows: out.length, stored: true };
+  const rows = (await readBoard(env, c.track)).filter(r => r.at < c.closesAt);
+  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, rows }), { expiration: c.expiresAt / 1000 });
+  return { rows: rows.length, stored: true };
 }
 
 async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
@@ -172,17 +173,19 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/comp/standings') {
-    let rows, skipped, truncated = false, at = now;
+    // Standings walk the board (or the snapshot) in order, joining entries, until COMP.top are eligible or 35 entry reads are spent.
+    // On the read limit they answer truncated: true and next: the index of the first row not walked. Call again with ?from=<next>&found=<eligible so far>:
+    // ranks continue from found + 1, eligibleBefore echoes found, and skipped counts only the rows walked in this call.
+    const num = k => Math.max(0, Number.parseInt(url.searchParams.get(k), 10) || 0);
+    const from = num('from'), found = num('found');
+    let source, at = now;
     if (url.searchParams.get('snapshot') === '1') {
       const snap = await kv.get(snapshotKey(c), 'json');
       if (!snap) return json({ error: 'no_snapshot' }, 404, origin);
-      at = snap.at; skipped = snap.skipped ?? 0; truncated = !!snap.truncated;
-      rows = [];
-      for (const r of snap.rows.slice(0, c.top)) rows.push({ row: r, entry: r.dk ? await kv.get(entryKey(c, r.dk), 'json') : null }); // entries fresh: a corrected wallet shows
-    } else {
-      const el = await eligibleRows(env, c, await readBoard(env, c.track), c.top);
-      rows = el.out; skipped = el.skipped; truncated = el.truncated;
-    }
+      source = snap.rows; at = snap.at;
+    } else source = await readBoard(env, c.track);
+    const j = await joinRows(env, c, source, { need: Math.max(0, c.top - found), from });
+    const rows = j.out, skipped = j.skipped, truncated = j.next !== null;
     const outRows = [];
     for (const [i, { row: r, entry }] of rows.entries()) {
       let handleNow = null, handleMoved = false, handleError = false;
@@ -190,9 +193,9 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
         const h = await resolveHandle(entry.handle, fetchFn, handleMs);
         if (h.ok) { handleNow = h.address; handleMoved = h.address !== entry.wallet; } else handleError = true;
       }
-      outRows.push({ rank: i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), trace: r.trace ?? null });
+      outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), trace: r.trace ?? null });
     }
-    return json({ comp: c.id, at, closesAt: c.closesAt, skipped, ...(truncated ? { truncated } : {}), rows: outRows }, 200, origin);
+    return json({ comp: c.id, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(truncated ? { truncated, next: j.next } : {}), rows: outRows }, 200, origin);
   }
 
   if (path === '/comp/entries' && req.method === 'GET') {
