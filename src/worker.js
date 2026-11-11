@@ -5,6 +5,7 @@ import { poll } from './poll.js';
 import { handlePaperApi } from './paper.js';
 import { dailyPaper } from './paper-daily.js';
 import { handleRaceApi } from './race.js';
+import { handleCompApi } from './comp.js';
 import { handleSubmitApi } from './submit.js';
 import { handleArcadeApi } from './arcade.js';
 
@@ -15,6 +16,7 @@ export default {
     if (req.method === 'POST' && pathname === '/discord') return handleDiscord(req, env, ctx);
     if (pathname.startsWith('/api/paper')) return handlePaperApi(req, env);
     if (pathname.startsWith('/race/')) return handleRaceApi(req, env, { waitUntil: p => ctx.waitUntil(p) });
+    if (pathname.startsWith('/comp/')) return handleCompApi(req, env);
     if (pathname.startsWith('/arcade/')) return handleArcadeApi(req, env);
     if (pathname === '/submit' || pathname.startsWith('/submit/')) return handleSubmitApi(req, env);
     if (pathname === '/health') return new Response('ok');
