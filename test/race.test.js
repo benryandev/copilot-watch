@@ -621,3 +621,95 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
   const bytes = Buffer.byteLength(body);
   assert.ok(bytes < RACE_MAX_BODY, `${bytes} bytes against ${RACE_MAX_BODY}`);
 });
+
+// ---- the competition's track: a row carries its device's key, and its name cannot be taken over (Task 2) ----
+{
+  const { openTracks } = await import('../src/race-tracks.js');
+  const { addTime, getBoard } = await import('../src/race.js');
+  const { dkOf } = await import('../src/comp.js');
+  const all = openTracks(registry, []); // enzo-v1 is closed in the default registry; tests open it through the lookup
+  const lookup = id => all[id] ?? null, E = all['enzo-v1'];
+  const DEV_A = 'a'.repeat(32), DEV_B = 'b'.repeat(32);
+  const enzoLap = (ms = 47200) => {
+    const v = E.length / (ms / 1000), tr = [];
+    for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]);
+    if (tr.at(-1)[0] !== ms) tr.push([ms, E.length, 0, 0]);
+    return { track: 'enzo-v1', name: 'Enzo Fan', ms, splits: E.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr };
+  };
+  const epost = (e, body, o = {}) => handleRaceApi(req('POST', '/race/time', { ip: freshIp(), body, ...o }), e, { now: o.now ?? NOW, lookup });
+  const board = async e => JSON.parse(await e.KV.get('race:top:enzo-v1'));
+
+  test('enzo: a post from a device stores dk on the row; the public views, the ghost and the admin view never carry it', async () => {
+    const e = env({ RACE_ADMIN_TOKEN: ADMIN });
+    const r = await epost(e, { ...enzoLap(), device: DEV_A });
+    assert.equal(r.status, 200);
+    const dk = await dkOf(DEV_A);
+    assert.equal((await board(e))[0].dk, dk);
+    assert.equal((await board(e)).length, 1);
+    const body = await r.text();
+    assert.ok(!body.includes(dk), 'post reply');
+    const adm = await (await handleRaceApi(req('GET', '/race/top?track=enzo-v1', { headers: { [RACE_ADMIN_HEADER]: ADMIN } }), e, { lookup })).text();
+    const pubTop = await (await handleRaceApi(req('GET', '/race/top?track=enzo-v1'), e, { lookup })).text();
+    const ghost = await (await handleRaceApi(req('GET', '/race/ghost?track=enzo-v1'), e, { lookup })).text();
+    for (const [n, t] of [['admin top', adm], ['public top', pubTop], ['ghost', ghost]]) { assert.ok(t.includes('Enzo Fan'), n); assert.ok(!t.includes(dk) && !t.includes('"dk"'), n); }
+  });
+
+  test('enzo: a faster lap under the same name from another device is refused name_taken and the first row is unchanged', async () => {
+    const e = env();
+    assert.equal((await epost(e, { ...enzoLap(48000), device: DEV_A })).status, 200);
+    const before = await board(e);
+    const r = await epost(e, { ...enzoLap(47000), device: DEV_B }, { now: NOW + 1 });
+    assert.equal(r.status, 409); assert.equal(await err(r), 'name_taken');
+    assert.deepEqual(await board(e), before);
+    assert.equal((await epost(e, { ...enzoLap(47000), name: 'enzo fan', device: DEV_B }, { now: NOW + 2 })).status, 409, 'case does not matter');
+  });
+
+  test('enzo: a faster lap from the same device under the same name replaces the row', async () => {
+    const e = env();
+    await epost(e, { ...enzoLap(48000), device: DEV_A });
+    const r = await epost(e, { ...enzoLap(47000), device: DEV_A }, { now: NOW + 1 });
+    assert.equal(r.status, 200);
+    const rows = await board(e);
+    assert.equal(rows.length, 1); assert.equal(rows[0].ms, 47000); assert.equal(rows[0].dk, await dkOf(DEV_A));
+  });
+
+  test('enzo: the same device from another address replaces its own row and adds no second', async () => {
+    const e = env();
+    await epost(e, { ...enzoLap(48000), device: DEV_A }, { ip: '9.9.9.1' });
+    const r = await epost(e, { ...enzoLap(47000), name: 'Other Name', device: DEV_A }, { ip: '9.9.9.2', now: NOW + 1 });
+    assert.equal(r.status, 200);
+    const rows = await board(e);
+    assert.equal(rows.length, 1); assert.equal(rows[0].ms, 47000); assert.equal(rows[0].name, 'Other Name');
+  });
+
+  test('enzo: a post with no device stores no dk, and a later lap under that name from a device is accepted', async () => {
+    const e = env();
+    assert.equal((await epost(e, enzoLap(48000))).status, 200);
+    assert.ok(!('dk' in (await board(e))[0]) || (await board(e))[0].dk === undefined);
+    assert.ok(!(await e.KV.get('race:top:enzo-v1')).includes('"dk"'));
+    assert.equal((await epost(e, { ...enzoLap(47000), device: DEV_A }, { now: NOW + 1 })).status, 200);
+    assert.equal((await board(e))[0].dk, await dkOf(DEV_A));
+  });
+
+  test('lagoon: a row stores no dk and a second device under the same name replaces the row exactly as today', async () => {
+    const e = env();
+    const L = RACE_TRACKS['lagoon-v2'];
+    const lg = ms => { const v = L.length / (ms / 1000), tr = []; for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]); if (tr.at(-1)[0] !== ms) tr.push([ms, L.length, 0, 0]); return { track: 'lagoon-v2', name: 'Same', ms, splits: L.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr }; };
+    assert.equal((await post(e, { ...lg(60000), device: DEV_A })).status, 200);
+    assert.equal((await post(e, { ...lg(59000), device: DEV_B }, { now: NOW + 1 })).status, 200);
+    const raw = await e.KV.get('race:top:lagoon-v2');
+    assert.ok(!raw.includes('"dk"'));
+    const rows = JSON.parse(raw);
+    assert.equal(rows.length, 1); assert.equal(rows[0].ms, 59000);
+  });
+
+  test('addTime: lock refuses a different dk, accepts the same, and a row without dk is not protected', async () => {
+    const kv = memKV(), ent = (o = {}) => ({ track: 'enzo-v1', name: 'N', key: 'n', ms: 50000, splits: [1], trace: null, ...o });
+    await addTime(kv, ent({ dk: 'k1', lock: true }), 1);
+    assert.equal((await addTime(kv, ent({ dk: 'k2', lock: true, ms: 49000 }), 2)).error, 'name_taken');
+    assert.equal((await addTime(kv, ent({ dk: 'k1', lock: true, ms: 49000 }), 3)).best, true);
+    assert.equal((await addTime(kv, ent({ dk: 'k2', ms: 48000 }), 4)).best, true, 'no lock flag, no check (other tracks)');
+    const kv2 = memKV(); await addTime(kv2, ent(), 1);
+    assert.equal((await addTime(kv2, ent({ dk: 'k2', lock: true, ms: 49000 }), 2)).best, true);
+  });
+}

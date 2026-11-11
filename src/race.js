@@ -12,6 +12,7 @@
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
 import { raceTrack, RACE_MAX_MS } from './race-tracks.js';
+import { compFor, dkOf } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
 import { safeEqual } from './telegram.js';
 import { newId } from './paper.js';
 import { boardsOn, remoteBoards, BOARD_BUSY } from './boards.js';
@@ -170,14 +171,16 @@ export const getBoard = async (kv, track) => (await kv.get(boardKey(track), 'jso
  *  Returns {rank (1-based or null), best, rows, error?}. */
 export async function addTime(kv, entry, now = Date.now()) {
   const rows = await getBoard(kv, entry.track);
-  const same = r => r.key === entry.key || (entry.ipk && r.ipk === entry.ipk);
+  const same = r => r.key === entry.key || (entry.ipk && r.ipk === entry.ipk) || (entry.dk && r.dk === entry.dk);
+  // On the competition's track a name belongs to the device that first posted under it (a row with no dk has nothing to protect)
+  if (entry.lock && rows.some(r => r.key === entry.key && r.dk && r.dk !== entry.dk)) return { rank: null, best: false, rows, error: 'name_taken' };
   const held = rows.filter(same).sort(order)[0];
   if (held && held.ms <= entry.ms) return { rank: rows.indexOf(held) + 1, best: false, rows };
   if (entry.ak) {
     const mine = rows.filter(r => (r.ak || r.ipk) === entry.ak);
     if (mine.length >= RACE_ADDR_ROWS && !mine.some(same)) return { rank: null, best: false, rows, error: 'address_full' };
   }
-  const row = { id: newId(), name: entry.name, key: entry.key, ipk: entry.ipk || null, ak: entry.ak || null, ms: entry.ms, splits: entry.splits, trace: entry.trace || null, at: now };
+  const row = { id: newId(), name: entry.name, key: entry.key, ipk: entry.ipk || null, ak: entry.ak || null, ms: entry.ms, splits: entry.splits, trace: entry.trace || null, at: now, ...(entry.dk ? { dk: entry.dk } : {}) };
   const next = [...rows.filter(r => !same(r)), row].sort(order).slice(0, RACE_KEEP);
   const i = next.indexOf(row);
   if (i < 0) return { rank: held ? rows.indexOf(held) + 1 : null, best: false, rows }; // missed the top 100: nothing changes
@@ -290,14 +293,14 @@ export async function handleRaceApi(req, env, opts = {}) {
   }
 }
 
-async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
+async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = raceTrack } = {}) {
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
 
   if (req.method === 'GET' && url.pathname === '/race/top') {
     const track = url.searchParams.get('track') || '';
-    if (!raceTrack(track)) return json({ error: 'unknown_track' }, 404, origin);
+    if (!lookup(track)) return json({ error: 'unknown_track' }, 404, origin);
     const rows = await readBoard(env, track);
     // With the admin header, the whole board with ids (so an entry can be deleted by id); the public gets names only.
     if (isAdmin(req, env)) return json({ track, all: rows.map(({ id, name, ms, splits, trace, at }) => ({ id, name, ms, splits, trace: trace ? trace.length : null, at })) }, 200, origin);
@@ -307,7 +310,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
   // The ghost: the fastest lap on the board with its checkpoint splits and, when it has one, its path
   if (req.method === 'GET' && url.pathname === '/race/ghost') {
     const track = url.searchParams.get('track') || '';
-    if (!raceTrack(track)) return json({ error: 'unknown_track' }, 404, origin);
+    if (!lookup(track)) return json({ error: 'unknown_track' }, 404, origin);
     const r = (await readBoard(env, track))[0];
     return json({ track, ghost: r ? { name: r.name, ms: r.ms, splits: r.splits, trace: r.trace || null, at: r.at } : null }, 200, origin);
   }
@@ -327,7 +330,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
       return json({ error: 'rate', retryAfter: Math.min(wait, RACE_RATE_SEC) }, 429, origin, { 'retry-after': String(Math.min(wait, RACE_RATE_SEC)) });
     }
     await kv.put(k, JSON.stringify(open ? { t: open.t, n: open.n + 1 } : { t: now, n: 1 }), { expirationTtl: Math.max(60, RACE_RATE_SEC) }); // KV won't take a TTL under 60 s; the window is checked above
-    const p = parseTime(r.body);
+    const p = parseTime(r.body, lookup);
     if (!p.ok) {
       // Rejections are rare and the message to the player is short: keep the detail in the log for a tail
       console.log('race reject', JSON.stringify({ error: p.error, why: p.why ?? null, segment: p.segment ?? null, ms: r.body?.ms, splits: r.body?.splits, trace: Array.isArray(r.body?.trace) ? r.body.trace.length : null, name: r.body?.name }));
@@ -337,13 +340,14 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
       p.entry.ak = await hashHex(`race:board:${ip}`); // the address (rows from before tokens carry this very hash as ipk)
       p.entry.ipk = p.entry.device ? await hashHex(`race:board:${ip}:${p.entry.device}`) : p.entry.ak; // the player: address and device
     }
+    if (compFor(p.entry.track) && p.entry.device) { p.entry.dk = await dkOf(p.entry.device); p.entry.lock = true; } // the competition's track: tied to the device, with no address in it
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
-    if (error) { // the address already holds its five rows and this would be a sixth
+    if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken
       console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));
       return json({ error }, 409, origin);
     }
     console.log('race post', JSON.stringify({ name: p.entry.name, ms: p.entry.ms, rank, best }));
-    if (rank === 1 && best) announceRecord(env, { track: p.entry.track, trackName: raceTrack(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
+    if (rank === 1 && best) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
     await countEvent(kv, p.entry.track, 'post', ip, now);
     return json({ ok: true, rank, best, top: pub(rows) }, 200, origin);
   }
@@ -354,7 +358,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
     const r = await readJson(req);
     if (r.error) return json({ error: r.error }, r.status, origin);
     const { track, kind } = r.body && typeof r.body === 'object' ? r.body : {};
-    if (typeof track !== 'string' || !raceTrack(track)) return json({ error: 'unknown_track' }, 400, origin);
+    if (typeof track !== 'string' || !lookup(track)) return json({ error: 'unknown_track' }, 400, origin);
     if (typeof kind !== 'string' || kind === 'post' || !RACE_EVENTS.includes(kind)) return json({ error: 'bad_kind' }, 400, origin);
     const fresh = await countEvent(kv, track, kind, req.headers.get('cf-connecting-ip') || '?', now);
     if (fresh && kind === 'open') console.log('race open', JSON.stringify(openLine(req, r.body))); // one line per counted open, so a day's opens can be told apart afterwards
@@ -365,7 +369,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
   if (req.method === 'GET' && url.pathname === '/race/stats') {
     if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
     const track = url.searchParams.get('track') || '';
-    if (!raceTrack(track)) return json({ error: 'unknown_track' }, 404, origin);
+    if (!lookup(track)) return json({ error: 'unknown_track' }, 404, origin);
     const days = Math.min(RACE_STATS_DAYS, Math.max(1, Number.parseInt(url.searchParams.get('days'), 10) || 14));
     return json({ track, days: await getStats(kv, track, days, now) }, 200, origin);
   }
@@ -381,7 +385,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null } = {}) {
     const b = r.body && typeof r.body === 'object' ? r.body : {};
     const q = k => (typeof b[k] === 'string' && b[k]) || url.searchParams.get(k) || '';
     const track = q('track'), id = q('id'), name = q('name');
-    if (!raceTrack(track)) return json({ error: 'unknown_track' }, 400, origin);
+    if (!lookup(track)) return json({ error: 'unknown_track' }, 400, origin);
     if (!id && !name) return json({ error: 'need_id_or_name' }, 400, origin);
     const which = { id: id || null, name: name || null };
     const removed = boardsOn(env) ? await remoteBoards(env).raceRemove(track, which) : await removeTime(kv, track, which);

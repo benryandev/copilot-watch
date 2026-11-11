@@ -123,3 +123,14 @@ test('mirror writes land in order: a slow first put never leaves KV behind the b
   await b.mirrored; // the object's mirror chain, settled
   assert.deepEqual((await kv.get(KEY, 'json')).map(r => r.name), ['Tynus', 'Ninja1']);
 });
+
+test('raceAdd through the object keeps dk on the row and returns name_taken to a different device', async () => {
+  const k = 'race:top:enzo-v1', b = new Boards(fakeCtx(), { KV: memKV() });
+  const e = (dk, ms) => ({ track: 'enzo-v1', name: 'Enzo', key: 'enzo', ms, splits: [1, 2], trace: null, ipk: 'ip-' + dk, ak: 'a', dk, lock: true });
+  assert.equal((await (await call(b, 'raceAdd', { entry: e('k1', 50000), now: 1 }, k)).json()).best, true);
+  assert.equal((await rowsOf(await call(b, 'read', {}, k)))[0].dk, 'k1');
+  const r = await (await call(b, 'raceAdd', { entry: e('k2', 49000), now: 2 }, k)).json();
+  assert.equal(r.error, 'name_taken');
+  const rows = await rowsOf(await call(b, 'read', {}, k));
+  assert.equal(rows.length, 1); assert.equal(rows[0].ms, 50000);
+});
