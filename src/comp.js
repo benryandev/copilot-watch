@@ -1,5 +1,5 @@
 // The Circuito Enzo lap-time competition: its fixed values, and the pure parsing of an entry.
-import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson } from './race.js';
+import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, isAdmin } from './race.js';
 import { raceTrack } from './race-tracks.js';
 
 export const COMP = Object.freeze({
@@ -131,6 +131,96 @@ export function netOf(ip) {
   return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':');
 }
 
+// ---- the organiser's side: standings, the snapshot, deletion ----
+
+export const snapshotKey = c => 'comp:' + c.id + ':snapshot';
+const entryPrefix = c => 'comp:' + c.id + ':entry:';
+
+/** Every key under a prefix, following the cursor past KV's 1,000-key pages. */
+async function listAll(kv, prefix) {
+  const names = [];
+  let cursor;
+  do {
+    const page = await kv.list({ prefix, ...(cursor ? { cursor } : {}) });
+    for (const k of page.keys) names.push(k.name);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return names;
+}
+
+/** The first `limit` board rows that have an entry, in board order, each with its entry, and how many faster rows had none. */
+async function eligibleRows(env, c, rows, limit) {
+  const out = [];
+  let skipped = 0;
+  for (const r of rows) {
+    if (out.length >= limit) break;
+    const entry = r.dk ? await env.KV.get(entryKey(c, r.dk), 'json') : null;
+    if (entry) out.push({ row: r, entry }); else skipped++;
+  }
+  return { out, skipped };
+}
+
+/** Store the top eligible rows as the competition's result. Only within 24 h after the close, and never over an existing snapshot, unless forced. */
+export async function takeSnapshot(env, now, { force = false } = {}) {
+  const c = COMP;
+  if (!force && !(now >= c.closesAt && now < c.closesAt + 86400000)) return { rows: 0, stored: false };
+  if (!force && (await env.KV.get(snapshotKey(c))) !== null) return { rows: 0, stored: false };
+  const { out, skipped } = await eligibleRows(env, c, await readBoard(env, c.track), c.top);
+  await env.KV.put(snapshotKey(c), JSON.stringify({ at: now, skipped, rows: out.map(x => x.row) }), { expiration: c.expiresAt / 1000 });
+  return { rows: out.length, stored: true };
+}
+
+async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
+  const c = COMP, kv = env.KV;
+  if (!isAdmin(req, env)) return json({ error: 'admin' }, 403, origin);
+  if (url.searchParams.get('comp') !== c.id) return json({ error: 'unknown_comp' }, 404, origin);
+  const path = url.pathname;
+
+  if (req.method === 'GET' && path === '/comp/standings') {
+    let rows, skipped, at = now;
+    if (url.searchParams.get('snapshot') === '1') {
+      const snap = await kv.get(snapshotKey(c), 'json');
+      if (!snap) return json({ error: 'no_snapshot' }, 404, origin);
+      at = snap.at; skipped = snap.skipped ?? 0;
+      rows = [];
+      for (const r of snap.rows) rows.push({ row: r, entry: r.dk ? await kv.get(entryKey(c, r.dk), 'json') : null }); // entries fresh: a corrected wallet shows
+    } else {
+      const el = await eligibleRows(env, c, await readBoard(env, c.track), c.top);
+      rows = el.out; skipped = el.skipped;
+    }
+    const outRows = [];
+    for (const [i, { row: r, entry }] of rows.entries()) {
+      let handleNow = null, handleMoved = false;
+      if (entry?.handle) {
+        const h = await resolveHandle(entry.handle, fetchFn, handleMs);
+        if (h.ok) { handleNow = h.address; handleMoved = h.address !== entry.wallet; }
+      }
+      outRows.push({ rank: i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, trace: r.trace ?? null });
+    }
+    return json({ comp: c.id, at, closesAt: c.closesAt, skipped, rows: outRows }, 200, origin);
+  }
+
+  if (path === '/comp/entries' && (req.method === 'GET' || req.method === 'DELETE')) {
+    const names = await listAll(kv, entryPrefix(c));
+    if (req.method === 'GET') {
+      const entries = [];
+      for (const n of names) { const e = await kv.get(n, 'json'); if (e) entries.push(e); }
+      return json({ count: entries.length, entries }, 200, origin);
+    }
+    for (const n of names) await kv.delete(n);
+    await kv.delete(countKey(c));
+    await kv.delete(snapshotKey(c));
+    return json({ removed: names.length }, 200, origin);
+  }
+
+  if (req.method === 'POST' && path === '/comp/snapshot') {
+    return json(await takeSnapshot(env, now, { force: url.searchParams.get('force') === '1' }), 200, origin);
+  }
+  return json({ error: 'not_found' }, 404, origin);
+}
+
+const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/snapshot']);
+
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
 
 /** Routes under /comp/. `lookup` and `fetchFn` are for tests; they are never read from the request. */
@@ -138,6 +228,7 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV, c = COMP;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
+  if (ADMIN_PATHS.has(url.pathname)) return adminApi(req, env, url, { now, fetchFn, handleMs }, origin);
   const isEnter = req.method === 'POST' && url.pathname === '/comp/enter';
   const isEntered = req.method === 'GET' && url.pathname === '/comp/entered';
   if (!isEnter && !isEntered) return json({ error: 'not_found' }, 404, origin);

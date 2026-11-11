@@ -280,3 +280,138 @@ test('no response carries dk, and only the confirm answer carries a wallet or ha
     assert.ok(!b.includes(FIX.benryan) && !b.includes(FIX.snek) && !/handle|wallet/.test(b.replace(/handle_unknown|handle_unavailable/g, '')), b);
   }
 });
+
+// ---- Task 4: standings, snapshot, deletion ----
+import { takeSnapshot } from '../src/comp.js';
+import { boardKey, RACE_ADMIN_HEADER } from '../src/race.js';
+
+const ADMIN = 'adm-tok';
+const aenv = () => ({ KV: memKV(), RACE_ADMIN_TOKEN: ADMIN });
+const areq = (method, path, { admin = true, origin = O } = {}) => new Request(`https://w${path}`, { method, headers: { ...(origin ? { origin } : {}), ...(admin ? { [RACE_ADMIN_HEADER]: ADMIN } : {}) } });
+const adm = (e, method, path, o = {}) => handleCompApi(areq(method, path, o), e, { now: NOW, lookup, ...o });
+const dev = n => String(n).padStart(32, '0');
+const row = async (n, ms, device, over = {}) => ({ id: 'r' + n, name: 'P' + n, key: 'p' + n, ipk: 'ipk' + n, ak: 'ak' + n, ms, splits: [ms], trace: [[0, 0]], at: 1000 + n, ...(device ? { dk: await dkOf(device) } : {}), ...over });
+const seedEntry = async (e, device, over = {}) => e.KV.put(entryKey(COMP, await dkOf(device)), JSON.stringify({ name: 'N', x: 'xx', wallet: FIX.benryan, handle: null, at: 5, ...over }), { expiration: COMP.expiresAt / 1000 });
+const putBoard = (e, rows) => e.KV.put(boardKey(COMP.track), JSON.stringify(rows));
+
+test('admin routes answer 403 admin without the header, and work on a closed track', async () => {
+  const e = aenv();
+  for (const [m, p] of [['GET', 'standings'], ['GET', 'entries'], ['DELETE', 'entries'], ['POST', 'snapshot']]) {
+    const r = await adm(e, m, `/comp/${p}?comp=${COMP.id}`, { admin: false });
+    assert.equal(r.status, 403, p); assert.equal(await err(r), 'admin');
+  }
+  const r = await handleCompApi(areq('GET', `/comp/standings?comp=${COMP.id}`), e, { now: NOW }); // default lookup: track closed
+  assert.equal(r.status, 200);
+  assert.equal((await handleCompApi(areq('GET', '/comp/standings?comp=nope'), e, { now: NOW })).status, 404);
+});
+
+test('standings join board rows to entries, count faster rows without one, never carry dk', async () => {
+  const e = aenv();
+  const rows = [await row(1, 30000, null), await row(2, 31000, dev(2)), await row(3, 32000, dev(3)), await row(4, 33000, dev(4))];
+  await putBoard(e, rows);
+  await seedEntry(e, dev(3), { name: 'Three' });
+  await seedEntry(e, dev(4), { name: 'Four' });
+  const r = await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`);
+  const text = await r.text(), body = JSON.parse(text);
+  assert.equal(body.skipped, 2); assert.equal(body.rows.length, 2);
+  assert.deepEqual(body.rows.map(x => [x.rank, x.name, x.ms, x.postedAt, x.eligible, x.entry.name]), [[1, 'P3', 32000, 1003, true, 'Three'], [2, 'P4', 33000, 1004, true, 'Four']]);
+  assert.deepEqual(body.rows[0].trace, [[0, 0]]);
+  assert.equal(body.comp, COMP.id); assert.equal(body.closesAt, COMP.closesAt); assert.equal(body.rows[0].handleNow, null); assert.equal(body.rows[0].handleMoved, false);
+  for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', await dkOf(dev(3))]) assert.ok(!text.includes(k), k);
+});
+
+test('standings stop at the top five eligible', async () => {
+  const e = aenv();
+  await putBoard(e, await Promise.all([1, 2, 3, 4, 5, 6, 7].map(n => row(n, 30000 + n, dev(n)))));
+  for (let n = 1; n <= 7; n++) await seedEntry(e, dev(n));
+  const body = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`)).json();
+  assert.equal(body.rows.length, 5); assert.equal(body.skipped, 0);
+});
+
+test('handleMoved is true only when the handle resolves elsewhere; a failed lookup gives null and false', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, dev(1)), await row(2, 31000, dev(2)), await row(3, 32000, dev(3))]);
+  await seedEntry(e, dev(1), { handle: 'benryan', wallet: FIX.benryan });
+  await seedEntry(e, dev(2), { handle: 'snek', wallet: FIX.benryan });
+  await seedEntry(e, dev(3), { handle: 'gone', wallet: FIX.benryan });
+  const fetchFn = async url => {
+    if (String(url).endsWith('/benryan')) return new Response(JSON.stringify({ resolved_addresses: { ada: FIX.benryan } }), { status: 200 });
+    if (String(url).endsWith('/snek')) return new Response(JSON.stringify({ resolved_addresses: { ada: FIX.snek } }), { status: 200 });
+    return new Response('', { status: 404 });
+  };
+  const rowsOut = (await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`, { fetchFn })).json()).rows;
+  assert.deepEqual(rowsOut.map(x => [x.handleNow, x.handleMoved]), [[FIX.benryan, false], [FIX.snek, true], [null, false]]);
+});
+
+test('snapshot freezes rows; a faster lap afterwards is absent, a corrected wallet shows', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, dev(1)), await row(2, 31000, dev(2))]);
+  await seedEntry(e, dev(1), { wallet: FIX.benryan }); await seedEntry(e, dev(2));
+  const at = COMP.closesAt + 1000;
+  assert.deepEqual(await takeSnapshot(e, at), { rows: 2, stored: true });
+  await putBoard(e, [await row(9, 20000, dev(9)), await row(1, 30000, dev(1)), await row(2, 31000, dev(2))]);
+  await seedEntry(e, dev(9));
+  await seedEntry(e, dev(1), { wallet: FIX.snek }); // corrected
+  const body = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`)).json();
+  assert.deepEqual(body.rows.map(x => x.name), ['P1', 'P2']);
+  assert.equal(body.rows[0].entry.wallet, FIX.snek); assert.equal(body.at, at);
+  const live = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`)).json();
+  assert.equal(live.rows[0].name, 'P9');
+});
+
+test('snapshot window, no overwrite, force, and expiry', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
+  assert.deepEqual(await takeSnapshot(e, COMP.closesAt - 1), { rows: 0, stored: false });
+  assert.deepEqual(await takeSnapshot(e, COMP.closesAt + 365 * 86400000), { rows: 0, stored: false }); // a year late
+  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null);
+  assert.deepEqual(await takeSnapshot(e, COMP.closesAt), { rows: 1, stored: true });
+  assert.equal(e.KV.m.get(`comp:${COMP.id}:snapshot`).expiresAt, COMP.expiresAt / 1000);
+  const first = await e.KV.get(`comp:${COMP.id}:snapshot`);
+  await putBoard(e, [await row(2, 29000, dev(2)), await row(1, 30000, dev(1))]); await seedEntry(e, dev(2));
+  assert.equal((await takeSnapshot(e, COMP.closesAt + 5)).stored, false);
+  assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), first);
+  assert.equal((await takeSnapshot(e, COMP.closesAt + 365 * 86400000, { force: true })).rows, 2);
+  const snap = JSON.parse(await e.KV.get(`comp:${COMP.id}:snapshot`));
+  assert.ok(snap.rows[0].dk && snap.rows[0].trace && snap.rows[0].splits);
+});
+
+test('POST /comp/snapshot obeys the window unless force=1', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
+  const post = (q, now) => handleCompApi(areq('POST', `/comp/snapshot?comp=${COMP.id}${q}`), e, { now, lookup });
+  assert.deepEqual(await (await post('', NOW)).json(), { rows: 0, stored: false });
+  assert.equal((await (await post('&force=1', NOW)).json()).rows, 1);
+  assert.equal((await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`)).json()).rows.length, 1);
+});
+
+test('snapshot=1 with no snapshot answers 404 no_snapshot', async () => {
+  const r = await adm(aenv(), 'GET', `/comp/standings?comp=${COMP.id}&snapshot=1`);
+  assert.equal(r.status, 404); assert.equal(await err(r), 'no_snapshot');
+});
+
+test('entries lists across KV pages without keys or dk; delete removes entries, count and snapshot', async () => {
+  const e = aenv();
+  for (let n = 1; n <= 1203; n++) await seedEntry(e, dev(n), { name: 'E' + n });
+  await e.KV.put(countKey(COMP), '1203');
+  await putBoard(e, [await row(1, 30000, dev(1))]);
+  await takeSnapshot(e, COMP.closesAt + 1);
+  await e.KV.put(`comp:${COMP.id}:rate:2026-11-20:x`, '3'); // other keys stay
+  const text = await (await adm(e, 'GET', `/comp/entries?comp=${COMP.id}`)).text(), body = JSON.parse(text);
+  assert.equal(body.count, 1203); assert.equal(body.entries.length, 1203);
+  assert.ok(!text.includes(await dkOf(dev(1))) && !/"dk"/.test(text));
+  const d = await (await adm(e, 'DELETE', `/comp/entries?comp=${COMP.id}`)).json();
+  assert.deepEqual(d, { removed: 1203 });
+  assert.equal(await e.KV.get(countKey(COMP)), null); assert.equal(await e.KV.get(`comp:${COMP.id}:snapshot`), null);
+  assert.equal((await (await adm(e, 'GET', `/comp/entries?comp=${COMP.id}`)).json()).count, 0);
+  assert.equal(await e.KV.get(`comp:${COMP.id}:rate:2026-11-20:x`), '3');
+});
+
+test('scheduled routes the new cron to the snapshot and leaves the others alone', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, dev(1))]); await seedEntry(e, dev(1));
+  const jobs = [];
+  const realNow = Date.now; Date.now = () => COMP.closesAt + 60000;
+  try { await handler.scheduled({ cron: '0 0 24 12 *' }, e, { waitUntil: p => jobs.push(p) }); await Promise.all(jobs); } finally { Date.now = realNow; }
+  assert.ok(await e.KV.get(`comp:${COMP.id}:snapshot`));
+});

@@ -5,9 +5,11 @@ export function memKV() {
   kv.get = async (k, type) => { const e = live(k); if (!e) return null; return type === 'json' ? JSON.parse(e.v) : e.v; };
   kv.put = async (k, v, o = {}) => { kv.writes++; m.set(k, { v: String(v), exp: o.expiration ? o.expiration * 1000 : o.expirationTtl ? kv.now + o.expirationTtl * 1000 : 0, expiresAt: o.expiration ?? null }); };
   kv.delete = async k => { m.delete(k); };
-  kv.list = async ({ prefix = '', cursor } = {}) => {
-    const keys = [...m.keys()].filter(k => k.startsWith(prefix) && live(k)).sort().map(name => ({ name }));
-    return { keys, list_complete: true, cursor: undefined };
+  kv.list = async ({ prefix = '', cursor, limit = 1000 } = {}) => {
+    const all = [...m.keys()].filter(k => k.startsWith(prefix) && live(k)).sort().map(name => ({ name }));
+    const from = cursor ? Number(cursor) : 0, keys = all.slice(from, from + Math.min(limit, 1000));
+    const done = from + keys.length >= all.length;
+    return { keys, list_complete: done, cursor: done ? undefined : String(from + keys.length) };
   };
   return kv;
 }

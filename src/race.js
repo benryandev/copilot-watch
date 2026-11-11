@@ -284,7 +284,7 @@ function announceRecord(env, rec, waitUntil) {
 }
 
 // The boards' writer when it is on (boards.js), else KV
-const readBoard = (env, track) => (boardsOn(env) ? remoteBoards(env).read(boardKey(track)) : getBoard(env.KV, track));
+export const readBoard = (env, track) => (boardsOn(env) ? remoteBoards(env).read(boardKey(track)) : getBoard(env.KV, track));
 
 export async function handleRaceApi(req, env, opts = {}) {
   try { return await raceApi(req, env, opts); } catch (e) {
