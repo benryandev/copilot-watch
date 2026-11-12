@@ -7,8 +7,8 @@ import { BOARD_BUSY } from './boards.js';
 export const COMP = Object.freeze({
   id: 'enzo-2026',
   track: 'enzo-v1',
-  closesAt: Date.parse('2026-12-24T00:00:00Z'), // new entries stop
-  payAt: Date.parse('2026-12-25T00:00:00Z'), // corrections stop
+  closesAt: Date.parse('2026-12-16T00:00:00Z'), // new entries stop
+  payAt: Date.parse('2026-12-17T00:00:00Z'), // corrections stop
   expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries expire, and the frozen board on the KV path (in the Durable Object it stays until the last DELETE /comp/entries)
   top: 5,
   maxEntries: 100000, // a ceiling one person cannot fill from a few networks in an afternoon (final review I2)
