@@ -1,7 +1,7 @@
 // copilot-world: the multiplayer room for the Strike ecosystem map (strikedrive.xyz).
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
 // trading alerts. One Durable Object ("main") holds everyone connected; src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, offChecker } from './world.js';
+import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, offChecker } from './world.js';
 import { RACE_ORIGINS, RACE_ADMIN_HEADER } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
@@ -19,6 +19,25 @@ const cors = origin => (RACE_ORIGINS.includes(origin)
 const json = (v, status, origin, extra = {}) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(origin), ...extra } });
 const isAdmin = (req, env) => !!env.RACE_ADMIN_TOKEN && safeEqual(req.headers.get(RACE_ADMIN_HEADER), env.RACE_ADMIN_TOKEN);
 const room = env => env.WORLD.get(env.WORLD.idFromName(ROOM));
+
+// ── The local load test (tools/load/world-load.mjs, 13 Nov 2026) ──
+// One machine opens hundreds of sockets from one address, which the per-address cap (WORLD_IP_MAX) refuses after four, and a
+// crowd of 250 is over the room's WORLD_MAX. Both stay exactly as they are unless the var WORLD_LOADTEST is "1", which only a
+// local run sets on the command line (pnpm run dev:world -- --var WORLD_LOADTEST:1); it is never in wrangler.world.toml (a
+// test checks). Even then the address comes from x-load-ip only on a request that also carries the admin token.
+export const LOAD_IP_HEADER = 'x-load-ip';
+export const loadTestOn = env => env?.WORLD_LOADTEST === '1';
+/** The client address the room keys a socket by: cf-connecting-ip, or under the load-test switch an admin's x-load-ip. */
+export function clientAddr(req, env) {
+  const fake = req.headers.get(LOAD_IP_HEADER);
+  if (fake && loadTestOn(env) && isAdmin(req, env)) return 'load:' + fake.slice(0, 64);
+  return req.headers.get('cf-connecting-ip') || '';
+}
+/** The room size: WORLD_MAX, or WORLD_LOADTEST_MAX (1 to 1000) under the load-test switch. */
+export function roomMax(env) {
+  const n = Number(env?.WORLD_LOADTEST_MAX);
+  return loadTestOn(env) && Number.isInteger(n) && n > 0 && n <= 1000 ? n : WORLD_MAX;
+}
 
 export default {
   async fetch(req, env) {
@@ -86,7 +105,7 @@ export class World {
       const blocks = (await ctx.storage.get('blocks')) || {};
       let guests = {};
       try { guests = env.WORLD_GUEST_TOKENS ? JSON.parse(env.WORLD_GUEST_TOKENS) : {}; } catch { console.warn('WORLD_GUEST_TOKENS is not JSON'); }
-      this.room = new Room({ ownerToken: env.WORLD_OWNER_TOKEN || null, guests, blocks });
+      this.room = new Room({ ownerToken: env.WORLD_OWNER_TOKEN || null, guests, blocks, max: roomMax(env) });
       const joined = [], now = Date.now();
       for (const ws of ctx.getWebSockets()) {
         const a = ws.deserializeAttachment();
@@ -148,7 +167,7 @@ export class World {
     const { pathname } = new URL(req.url);
     const now = Date.now();
     if (pathname === '/ws') {
-      const ipKey = await ipKeyOf(req.headers.get('cf-connecting-ip') || '', this.env.RACE_ADMIN_TOKEN || 'dev');
+      const ipKey = await ipKeyOf(clientAddr(req, this.env), this.env.RACE_ADMIN_TOKEN || 'dev');
       const id = crypto.randomUUID().slice(0, 8);
       const r = this.room.open(id, { ipKey }, now);
       if (!r.ok) return json({ error: r.error }, 403, req.headers.get('origin') || '');

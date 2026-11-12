@@ -144,8 +144,10 @@ const msg = (to, m) => [to, m];
 export class Room {
   /** @param {{ownerToken?: string, blocks?: Record<string, number>}} o blocks: kick blocks keyed s:<id> / i:<ipKey> → until ms */
   /** guests: { token: [names] } lets a named person (Shan, say) wear their own reserved name and nothing else */
-  constructor({ ownerToken = null, guests = {}, blocks = {}, raceTracks = WORLD_RACE_TRACKS } = {}) {
+  /** max: sockets in the room, WORLD_MAX unless the shell's local load-test switch says otherwise (world-worker.js roomMax) */
+  constructor({ ownerToken = null, guests = {}, blocks = {}, raceTracks = WORLD_RACE_TRACKS, max = WORLD_MAX } = {}) {
     this.ownerToken = ownerToken;
+    this.max = max;
     this.guests = new Map(Object.entries(guests || {}).filter(([t, names]) => t && Array.isArray(names)).map(([t, names]) => [t, new Set(names.map(fold))]));
     this.blocks = { ...blocks };
     this.players = new Map(); // id → player
@@ -175,7 +177,7 @@ export class Room {
   open(id, { ipKey }, now) {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
-    if (this.players.size >= WORLD_MAX) return { ok: false, error: 'full' };
+    if (this.players.size >= this.max) return { ok: false, error: 'full' };
     this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }

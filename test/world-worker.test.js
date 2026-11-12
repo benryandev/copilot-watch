@@ -156,3 +156,35 @@ test('World closes the older socket with 4001 dup when the same device joins aga
   assert.equal(w.sockets.has('a'), false);
   assert.equal((await (await w.fetch(new Request('https://w/presence'))).json()).online, 1);
 });
+
+test('load-test switch: x-load-ip and WORLD_LOADTEST_MAX count only with WORLD_LOADTEST=1, and the address only with the admin token', async () => {
+  const { clientAddr, roomMax, loadTestOn, LOAD_IP_HEADER } = await import('../src/world-worker.js');
+  const { WORLD_MAX, Room } = await import('../src/world.js');
+  const { readFileSync } = await import('node:fs');
+  const r = (h = {}) => new Request('https://w/ws', { headers: { 'cf-connecting-ip': '1.2.3.4', ...h } });
+  const on = { RACE_ADMIN_TOKEN: 'admin-1', WORLD_LOADTEST: '1', WORLD_LOADTEST_MAX: '300' };
+  const admin = { [RACE_ADMIN_HEADER]: 'admin-1', [LOAD_IP_HEADER]: '10.0.0.7' };
+  // Production: no switch, so the header is ignored even from the admin, and the room is WORLD_MAX whatever the max var says
+  assert.equal(clientAddr(r(admin), { RACE_ADMIN_TOKEN: 'admin-1' }), '1.2.3.4');
+  assert.equal(clientAddr(r(admin), { ...on, WORLD_LOADTEST: 'true' }), '1.2.3.4', 'only the exact string "1"');
+  assert.equal(roomMax({ WORLD_LOADTEST_MAX: '300' }), WORLD_MAX);
+  assert.equal(loadTestOn({}), false);
+  // Switch on: the header without the admin token, or with a wrong one, is ignored
+  assert.equal(clientAddr(r({ [LOAD_IP_HEADER]: '10.0.0.7' }), on), '1.2.3.4');
+  assert.equal(clientAddr(r({ ...admin, [RACE_ADMIN_HEADER]: 'nope' }), on), '1.2.3.4');
+  assert.equal(clientAddr(r(admin), on), 'load:10.0.0.7');
+  assert.equal(clientAddr(r({ [RACE_ADMIN_HEADER]: 'admin-1' }), on), '1.2.3.4', 'no header: the real address');
+  // The size override: integers 1 to 1000 only, anything else is WORLD_MAX
+  assert.equal(roomMax(on), 300);
+  for (const v of ['0', '-5', '2.5', '5000', 'x', undefined]) assert.equal(roomMax({ ...on, WORLD_LOADTEST_MAX: v }), WORLD_MAX, String(v));
+  // The room honours its max, and defaults to WORLD_MAX
+  assert.equal(new Room().max, WORLD_MAX);
+  const big = new Room({ max: 3 });
+  for (let i = 0; i < 3; i++) assert.equal(big.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
+  assert.deepEqual(big.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
+  // The World object builds its room from the env
+  const w = new World(fakeCtx(), { KV: memKV(), ...on }); await w.ready; assert.equal(w.room.max, 300);
+  const w2 = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x', WORLD_LOADTEST_MAX: '300' }); await w2.ready; assert.equal(w2.room.max, WORLD_MAX);
+  // Never deployed: the switch is not in the deploy config
+  assert.doesNotMatch(readFileSync(new URL('../wrangler.world.toml', import.meta.url), 'utf8'), /WORLD_LOADTEST/);
+});
