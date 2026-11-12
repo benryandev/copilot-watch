@@ -205,9 +205,9 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
         const h = await resolveHandle(entry.handle, fetchFn, handleMs);
         if (h.ok) { handleNow = h.address; handleMoved = h.address !== entry.wallet; } else handleError = true;
       }
-      outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), trace: r.trace ?? null });
+      outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), splits: r.splits ?? null, trace: r.trace ?? null });
     }
-    return json({ comp: c.id, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows }, 200, origin);
+    return json({ comp: c.id, track: c.track, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows }, 200, origin);
   }
 
   if (path === '/comp/entries' && req.method === 'GET') {

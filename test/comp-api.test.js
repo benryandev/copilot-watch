@@ -315,6 +315,8 @@ test('standings join board rows to entries, count faster rows without one, never
   assert.equal(body.skipped, 2); assert.equal(body.rows.length, 2);
   assert.deepEqual(body.rows.map(x => [x.rank, x.name, x.ms, x.postedAt, x.eligible, x.entry.name]), [[1, 'P3', 32000, 1003, true, 'Three'], [2, 'P4', 33000, 1004, true, 'Four']]);
   assert.deepEqual(body.rows[0].trace, [[0, 0]]);
+  assert.deepEqual(body.rows[0].splits, [32000], 'the checkpoint splits, for the lap review');
+  assert.equal(body.track, COMP.track, 'and the track, so the review tool knows which');
   assert.equal(body.comp, COMP.id); assert.equal(body.closesAt, COMP.closesAt); assert.equal(body.rows[0].handleNow, null); assert.equal(body.rows[0].handleMoved, false);
   for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', await dkOf(dev(3))]) assert.ok(!text.includes(k), k);
 });
