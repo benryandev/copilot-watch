@@ -11,9 +11,10 @@ export const COMP = Object.freeze({
   payAt: Date.parse('2026-12-25T00:00:00Z'), // corrections stop
   expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries and the frozen board expire
   top: 5,
-  maxEntries: 5000,
+  maxEntries: 100000, // a ceiling one person cannot fill from a few networks in an afternoon (final review I2)
   savesPerDay: 10, // stored saves per network per day
   lookupsPerDay: 20, // handle lookups per network per day
+  lookupsPerDayAll: 5000, // handle lookups across all visitors per UTC day, so a flood cannot get the worker refused by the handle service
 });
 
 export { PREVIEW_HEADER };
@@ -111,6 +112,8 @@ export function parseEntry(body) {
 
 export const entryKey = (c, dk) => 'comp:' + c.id + ':entry:' + dk;
 export const countKey = c => 'comp:' + c.id + ':count';
+/** The day's count of handle lookups across all visitors (UTC day). */
+export const lookupsAllKey = (c, now) => 'comp:' + c.id + ':lookups-all:' + new Date(now).toISOString().slice(0, 10);
 
 /** Resolve an ADA handle (bare, lower case) to its address. Never throws; gives up after timeoutMs. */
 export async function resolveHandle(name, fetchFn = fetch, timeoutMs = 5000) {
@@ -293,7 +296,10 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   if (handle) {
     const looked = Number(await kv.get(lookupKey)) || 0;
     if (looked >= c.lookupsPerDay) return json({ error: 'rate' }, 429, origin);
+    const allKey = lookupsAllKey(c, now), lookedAll = Number(await kv.get(allKey)) || 0;
+    if (lookedAll >= c.lookupsPerDayAll) return json({ error: 'handle_unavailable' }, 503, origin); // the page then asks for the address
     await kv.put(lookupKey, String(looked + 1), { expirationTtl: 2 * 86400 });
+    await kv.put(allKey, String(lookedAll + 1), { expirationTtl: 2 * 86400 });
     const h = await resolveHandle(handle, fetchFn, handleMs);
     if (!h.ok) return json({ error: h.error }, h.error === 'handle_unknown' ? 404 : 503, origin);
     if (body.confirm !== h.address) return json({ ok: false, confirm: { handle, address: h.address } }, 200, origin);

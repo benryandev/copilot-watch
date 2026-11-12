@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { COMP, parseEntry, parseHandle, netOf, dkOf, entryKey, countKey, resolveHandle, handleCompApi, elide } from '../src/comp.js';
+import { COMP, parseEntry, parseHandle, netOf, dkOf, entryKey, countKey, lookupsAllKey, resolveHandle, handleCompApi, elide } from '../src/comp.js';
 import { RACE_ORIGINS, hashHex } from '../src/race.js';
 import { openTracks } from '../src/race-tracks.js';
 import registry from '../src/tracks.json' with { type: 'json' };
@@ -154,21 +154,35 @@ test('refusals and the confirm answer do not use up a save', async () => {
   const e = env(); const fetchFn = handleFetch();
   for (let i = 0; i < 15; i++) await enter(e, good({ name: '' }), { ip: '4.4.4.4' }); // validation
   for (let i = 0; i < 12; i++) await enter(e, good({ wallet: '$benryan' }), { ip: '4.4.4.4', fetchFn }); // confirm answers
-  await e.KV.put(countKey(COMP), '5000');
+  await e.KV.put(countKey(COMP), '100000');
   for (let i = 0; i < 12; i++) await enter(e, good({ device: DEV2 }), { ip: '4.4.4.4' }); // full
   await e.KV.put(countKey(COMP), '0');
   assert.equal((await enter(e, good(), { ip: '4.4.4.4' })).status, 200);
 });
 
-test('the entry ceiling: a new entry at 5000 is full, a correction is not', async () => {
+test('handle lookups across all visitors stop at 5,000 a day: past it handle_unavailable, counted before the call, no call made (I2)', async () => {
+  assert.equal(COMP.lookupsPerDayAll, 5000);
+  const e = env(); let n = 0;
+  const f = async (...a) => { n++; return handleFetch()(...a); };
+  await e.KV.put(lookupsAllKey(COMP, NOW), '4999');
+  assert.equal((await enter(e, good({ wallet: '$benryan' }), { fetchFn: f, ip: '6.6.6.1' })).status, 200, 'the 5,000th');
+  assert.equal(n, 1); assert.equal(await e.KV.get(lookupsAllKey(COMP, NOW)), '5000');
+  const r = await enter(e, good({ wallet: '$benryan', device: DEV2 }), { fetchFn: f, ip: '6.6.6.2' });
+  assert.equal(r.status, 503); assert.equal(await err(r), 'handle_unavailable'); assert.equal(n, 1, 'no call past the ceiling');
+  assert.equal((await enter(e, good({ device: DEV2 }), { ip: '6.6.6.2' })).status, 200, 'an address entry still works');
+  assert.equal((await enter(e, good({ wallet: '$benryan', device: DEV2 }), { fetchFn: f, ip: '6.6.6.2', now: NOW + 86400000 })).status, 200, 'a new UTC day');
+});
+
+test('the entry ceiling: a new entry at 100,000 is full, a correction is not', async () => {
+  assert.equal(COMP.maxEntries, 100000);
   const e = env();
   await enter(e, good());
-  await e.KV.put(countKey(COMP), '5000');
+  await e.KV.put(countKey(COMP), '100000');
   let r = await enter(e, good({ device: DEV2 }));
   assert.equal(r.status, 403); assert.equal(await err(r), 'full');
   r = await enter(e, good({ name: 'Again' }));
   assert.equal(r.status, 200);
-  assert.equal(await e.KV.get(countKey(COMP)), '5000');
+  assert.equal(await e.KV.get(countKey(COMP)), '100000');
 });
 
 test('a handle entry needs the confirm round trip and stores both', async () => {
@@ -201,7 +215,7 @@ test('handle lookups are limited to twenty a day per network, counted before the
   for (let i = 0; i < 20; i++) await enter(e2, good({ wallet: '$benryan' }), { fetchFn: async () => { throw new Error('x'); }, ip: '3.3.3.3', handleMs: 20 });
   assert.equal((await enter(e2, good({ wallet: '$benryan' }), { fetchFn, ip: '3.3.3.3' })).status, 429);
   // a full refusal never reaches the handle service
-  const e3 = env(); await e3.KV.put(countKey(COMP), '5000'); calls = 0;
+  const e3 = env(); await e3.KV.put(countKey(COMP), '100000'); calls = 0;
   assert.equal(await err(await enter(e3, good({ wallet: '$benryan' }), { fetchFn })), 'full'); assert.equal(calls, 0);
 });
 

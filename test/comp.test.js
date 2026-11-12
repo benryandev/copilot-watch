@@ -18,7 +18,7 @@ test('COMP holds the competition values and is frozen', () => {
   assert.equal(COMP.payAt, Date.parse('2026-12-25T00:00:00Z'));
   assert.equal(COMP.expiresAt, Date.parse('2027-01-31T00:00:00Z'));
   assert.equal(COMP.top, 5);
-  assert.equal(COMP.maxEntries, 5000);
+  assert.equal(COMP.maxEntries, 100000); assert.equal(COMP.lookupsPerDayAll, 5000);
   assert.equal(COMP.savesPerDay, 10);
   assert.ok(Object.isFrozen(COMP));
 });
