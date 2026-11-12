@@ -18,6 +18,8 @@ service = "copilot-world"
 # invocation records (request metadata, and most of the volume). The lines hold counts, error names, lap times and
 # posted names, never addresses, chat ids or tokens. From 10 Nov 2026 one 'race open' line per counted open as well:
 # track, country, network name, browser kind and referrer host, so a day's opens can be told apart (8 Nov's 42 could not).
+# Competition entries (src/comp.js, Circuito Enzo) are kept in KV, not logged: board name, X handle, wallet and ADA handle,
+# keyed by a hash of a device token, expiring 31 January 2027, never returned by a public route.
 [observability]
 enabled = true
 head_sampling_rate = 1

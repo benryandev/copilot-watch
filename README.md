@@ -151,9 +151,30 @@ The form at `https://strikedrive.xyz/submit/` posts here (`src/submit.js`); same
 
 Nothing goes live from here: an approved project is added by hand to copilot-check `ecosystem/js/projects.js` and the site redeployed. The alert chat is a Worker secret: `pnpm dlx wrangler@4 secret put SUBMIT_TG_CHAT`. Without it, submissions are still stored.
 
+## Competition (Circuito Enzo)
+
+A fastest-lap competition on `enzo-v1` (`src/comp.js`, id `enzo-2026`): new entries until 00:00 UTC 24 December 2026,
+corrections until 00:00 UTC 25 December, entries and the board as it stood at the close kept until 31 January 2027. While
+`enzo-v1` is in `CLOSED_TRACKS` every route below answers as for a closed track unless the request carries the organiser's
+preview key (`x-race-preview`) or the admin header (`x-race-admin`, which opens the closed track for that request only).
+
+| Route | What |
+|---|---|
+| `POST /comp/enter` | Body `{comp, device, name, x, wallet, follows, adult, confirm?}`. A wallet given as an ADA handle (`$name`) is looked up at the handle service (5 s timeout) and answered `{ok: false, confirm: {handle, address}}` until the page sends that address back as `confirm`. Saved: `{ok: true, entered: true}`. Errors: 400 field codes, 403 `origin`/`closed`/`full`, 404 `handle_unknown`, 429 `rate`, 503 `handle_unavailable`/`board_busy`. |
+| `GET /comp/entered?comp=&device=` | `{entered}` for this device. Nothing else about the entry. |
+| `GET /comp/standings?comp=` | Admin only. The board joined to entries until five eligible laps are found (35 entry reads a request: `truncated`, `next` and `nextFound` say where to go on with `from` and `found`). `snapshot=1` after the close reads the board as it stood at the close. Each row carries its entry, its splits and trace, and for a handle entry `handleNow` and `handleMoved`. |
+| `GET /comp/entries?comp=` | Admin only. Entries 35 at a time, with `cursor`. |
+| `DELETE /comp/entries?comp=` | Admin only. Deletes 35 a call; repeat until `done: true`, which also drops the board put aside at the close. |
+| `GET /comp/preview-key` | Admin only. The organiser's preview key and link (16 hex derived from the admin token: a new token makes a new key). |
+
+On `enzo-v1` each board row also keeps `dk`, a hash of the posting device's token (no address in it), so a lap stays tied to
+the entry when the device changes network, and a name held by one device is refused to another (`409 name_taken`). The row's
+`dk` never leaves the worker. The board's writer (copilot-world `Boards`) puts the board aside on the first post at or after
+the close; deploy copilot-world before or with this worker, or Enzo rows are stored without `dk` and the name lock is off.
+
 ## Privacy
 
-Stored per chat: the Telegram chat id or Discord channel and server ids, the user id that set the watch (Discord permissions), the accounts watched, the alert threshold and language, and per account the last 200 fill ids and open copies seen (public data). Alert text is stored only when Telegram or Discord can't take it, for up to an hour so it can be resent; logs carry counts only. `/stop` deletes the chat's data; accounts no longer watched by anyone are deleted with it. Usage is kept as daily totals with no ids attached (new chats, `/stop`s, paper copies made, arrivals from the Copilot Check link), for 400 days. Race leaderboard: the name, lap time, checkpoint splits and when it was set, for the top 100 per track; no IPs or account ids. Race funnel: daily counts only, plus a hashed visitor key per stage that expires after 2 days. Project submissions: what the form asks for (including the contact given), for 180 days; no IPs.
+Stored per chat: the Telegram chat id or Discord channel and server ids, the user id that set the watch (Discord permissions), the accounts watched, the alert threshold and language, and per account the last 200 fill ids and open copies seen (public data). Alert text is stored only when Telegram or Discord can't take it, for up to an hour so it can be resent; logs carry counts only. `/stop` deletes the chat's data; accounts no longer watched by anyone are deleted with it. Usage is kept as daily totals with no ids attached (new chats, `/stop`s, paper copies made, arrivals from the Copilot Check link), for 400 days. Race leaderboard: the name, lap time, checkpoint splits and when it was set, for the top 100 per track; no IPs or account ids. Race funnel: daily counts only, plus a hashed visitor key per stage that expires after 2 days. Project submissions: what the form asks for (including the contact given), for 180 days; no IPs. Competition entries: the board name, X handle, wallet address and the ADA handle if one was given, keyed by a hash of the device token, until 31 January 2027; a hashed network key per day for the entry and lookup limits (2 days); never returned by a public route.
 
 ## Limits
 
