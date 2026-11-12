@@ -783,19 +783,47 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal((await (await call({ entry: { ...ent('k2', 'Copier'), ms: 47100 }, now: 2 })).json()).error, 'copied_path');
   });
 
-  test('addTime compares a new lap with the ten fastest rows and any within 2% of its time, never more than 20, never its own device', async () => {
+  test('addTime compares a new lap with every row on the board except its own device\'s and rows without a trace (N2)', async () => {
     const kv = memKV(), seen = [];
-    const spy = (a, b) => { seen.push(b); return false; };
+    const spy = (a, b) => { seen.push(b[0][0]); return null; };
     const L = loopLap(47200);
-    for (let i = 0; i < 40; i++) await addTime(kv, { track: 'enzo-v1', name: 'R' + i, key: 'r' + i, ms: 40000 + i * 100, splits: L.splits, trace: [[i, 0, 0, 0], [i + 1, 1, 0, 0]], ipk: 'i' + i, ak: 'a' + i, dk: 'd' + i, lock: true }, 1, { isCopy: () => false });
-    const rows = await getBoard(kv, "enzo-v1"), at = t => rows.find(x => x.trace[0][0] === t[0][0]);
-    // 43,000 ms: rows within 2% are 42,140 to 43,860 ms (R22 to R38), seventeen, less the device's own R35; with the top ten 26, cut to 20
-    await addTime(kv, { track: 'enzo-v1', name: 'New', key: 'new', ms: 43000, splits: L.splits, trace: L.trace, ipk: 'x', ak: 'x', dk: 'd35', lock: true }, 2, { isCopy: spy });
-    const names = seen.map(t => at(t).name);
-    assert.equal(names.length, 20);
-    assert.deepEqual(names.slice(0, 10), ['R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9']);
-    assert.ok(!names.includes('R35'), 'never the device\'s own row');
-    assert.ok(names.slice(10).every(n => Math.abs(rows.find(x => x.name === n).ms - 43000) <= 860), names.join());
+    for (let i = 0; i < 40; i++) await addTime(kv, { track: 'enzo-v1', name: 'R' + i, key: 'r' + i, ms: 40000 + i * 100, splits: L.splits, trace: i === 7 ? null : [[i, 0, 0, 0], [i + 1, 1, 0, 0]], ipk: 'i' + i, ak: 'a' + i, dk: 'd' + i, lock: true }, 1, { copyOf: () => null });
+    await addTime(kv, { track: 'enzo-v1', name: 'New', key: 'new', ms: 43000, splits: L.splits, trace: L.trace, ipk: 'x', ak: 'x', dk: 'd35', lock: true }, 2, { copyOf: spy });
+    assert.equal(seen.length, 38);
+    assert.ok(!seen.includes(35) && !seen.includes(7));
+  });
+
+  // N1, N2: copies the old candidate choice and the 95% test let through
+  const R = E.length / (2 * Math.PI);
+  const onLoop = (ms, lat = (u) => 0) => { const tr = []; for (let t = 0; t <= ms; t += 100) { const u = Math.min(t, ms) / ms, th = 2 * Math.PI * u, l = lat(u); tr.push([t, Math.round((R + l) * Math.sin(th) * 10) / 10, Math.round((R - (R + l) * Math.cos(th)) * 10) / 10, 0]); } return tr; };
+  const row = (n, ms, trace) => ({ track: 'enzo-v1', name: 'N' + n, key: 'n' + n, ms, splits: [1], trace, ipk: 'ip' + n, ak: 'ak' + n, dk: 'dk' + n, lock: true });
+  const own = (lo, hi) => (u) => (u >= lo && u <= hi ? 1.5 * Math.sin(Math.PI * (u - lo) / (hi - lo)) : 0);
+  test('a lap that drives its own line for 8% and copies the other 92% exactly is refused copied_path (N1)', async () => {
+    const kv = memKV();
+    await addTime(kv, row(1, 47200, onLoop(47200, (u) => 3 + Math.sin(9 * u))), 1);
+    const r = await addTime(kv, row(2, 47100, onLoop(47100, (u) => 3 + Math.sin(9 * u) + own(0.4, 0.48)(u))), 2);
+    assert.equal(r.error, 'copied_path');
+  });
+  test('a spliced lap, the first half of one row and the second half of another, is refused copied_path (N1)', async () => {
+    const kv = memKV(), A = onLoop(47200, (u) => 2 * Math.sin(7 * u)), B = onLoop(47400, (u) => -2 + Math.cos(5 * u));
+    await addTime(kv, row(1, 47200, A), 1); await addTime(kv, row(2, 47400, B), 1);
+    const h = Math.floor(A.length / 2), S = [...A.slice(0, h), ...B.slice(h).map(([t, x, z, hh]) => [t - 200 + (A[h][0] - B[h - 1][0]) + 100, x, z, hh])];
+    S[S.length - 1][0] = 47000;
+    const r = await addTime(kv, row(3, 47000, S), 2);
+    assert.equal(r.error, 'copied_path');
+  });
+  test('a copy of rank 31 re-timed 0.75% faster on a board of 40 close rows is refused (N2)', async () => {
+    const kv = memKV();
+    for (let i = 0; i < 40; i++) await addTime(kv, row(i, 46000 + i * 20, onLoop(46000 + i * 20, (u) => (i - 20) * 0.4 + Math.sin(3 * u + i))), 1);
+    const src = (await getBoard(kv, 'enzo-v1'))[30], ms = Math.round(src.ms * 0.9925);
+    const r = await addTime(kv, row(99, ms, src.trace.map(([t, x, z, h]) => [Math.min(ms, Math.round(t * 0.9925)), x, z, h])), 2);
+    assert.equal(r.error, 'copied_path');
+  });
+  test('honest laps a metre and a half apart, or wobbling half a metre about one line, are untouched (N1)', async () => {
+    const kv = memKV();
+    await addTime(kv, row(1, 47200, onLoop(47200)), 1);
+    assert.equal((await addTime(kv, row(2, 47100, onLoop(47100, () => 1.5)), 2)).best, true);
+    assert.equal((await addTime(kv, row(3, 47000, onLoop(47000, (u) => 0.5 * Math.sin(2 * Math.PI * u * 18))), 3)).best, true);
   });
 
   test('raceway and lagoon: no comparison runs, and an exact copy of the leader from another device is accepted as today', async () => {
@@ -803,8 +831,8 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     const spy = () => { calls++; return true; };
     for (const track of ['realfi-v1', 'lagoon-v2']) {
       const tr = [[0, 0, 0, 0], [100, 2, 0, 0], [200, 4, 0, 0]];
-      await addTime(kv, { track, name: 'A', key: 'a', ms: 30000, splits: [1], trace: tr, ipk: 'ia', ak: 'aa', dk: undefined }, 1, { isCopy: spy });
-      assert.equal((await addTime(kv, { track, name: 'B', key: 'b', ms: 29000, splits: [1], trace: tr, ipk: 'ib', ak: 'ab' }, 2, { isCopy: spy })).best, true);
+      await addTime(kv, { track, name: 'A', key: 'a', ms: 30000, splits: [1], trace: tr, ipk: 'ia', ak: 'aa', dk: undefined }, 1, { copyOf: spy });
+      assert.equal((await addTime(kv, { track, name: 'B', key: 'b', ms: 29000, splits: [1], trace: tr, ipk: 'ib', ak: 'ab' }, 2, { copyOf: spy })).best, true);
     }
     assert.equal(calls, 0);
     const e = env();
