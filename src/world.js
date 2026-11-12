@@ -81,6 +81,7 @@ export function parsePose(m) {
 // ---- the room ----
 
 export const WORLD_MAX = 200; // sockets in the room
+export const LOAD_IP_HEADER = 'x-load-ip'; // the address a local load test names per socket (world-worker.js clientAddr, honoured only under WORLD_LOADTEST=1)
 export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms

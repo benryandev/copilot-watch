@@ -158,8 +158,8 @@ test('World closes the older socket with 4001 dup when the same device joins aga
 });
 
 test('load-test switch: x-load-ip and WORLD_LOADTEST_MAX count only with WORLD_LOADTEST=1, and the address only with the admin token', async () => {
-  const { clientAddr, roomMax, loadTestOn, LOAD_IP_HEADER } = await import('../src/world-worker.js');
-  const { WORLD_MAX, Room } = await import('../src/world.js');
+  const { clientAddr, roomMax, loadTestOn } = await import('../src/world-worker.js');
+  const { WORLD_MAX, Room, LOAD_IP_HEADER } = await import('../src/world.js');
   const { readFileSync } = await import('node:fs');
   const r = (h = {}) => new Request('https://w/ws', { headers: { 'cf-connecting-ip': '1.2.3.4', ...h } });
   const on = { RACE_ADMIN_TOKEN: 'admin-1', WORLD_LOADTEST: '1', WORLD_LOADTEST_MAX: '300' };
@@ -185,6 +185,8 @@ test('load-test switch: x-load-ip and WORLD_LOADTEST_MAX count only with WORLD_L
   // The World object builds its room from the env
   const w = new World(fakeCtx(), { KV: memKV(), ...on }); await w.ready; assert.equal(w.room.max, 300);
   const w2 = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x', WORLD_LOADTEST_MAX: '300' }); await w2.ready; assert.equal(w2.room.max, WORLD_MAX);
+  // workerd refuses a main module exporting anything but functions and classes (a string export broke wrangler dev)
+  for (const [k, v] of Object.entries(await import('../src/world-worker.js'))) assert.ok(typeof v === 'function' || (k === 'default' && typeof v === 'object'), k);
   // Never deployed: the switch is not in the deploy config
   assert.doesNotMatch(readFileSync(new URL('../wrangler.world.toml', import.meta.url), 'utf8'), /WORLD_LOADTEST/);
 });
