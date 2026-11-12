@@ -365,6 +365,42 @@ test('standings also return the rows walked without an entry as others, with the
   assert.equal(body.skipped, body.others.length);
 });
 
+test('GET /comp/board: every row as name, ms, postedAt, splits, trace; snapshot=1 from the frozen copy, else the live board before the close; admin only, works while closed (N2)', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, DEV), await row(2, 31000, null), await row(3, 32000, DEV2, { at: COMP.closesAt + 5 })]);
+  const get = async (q = '', o = {}) => adm(e, 'GET', `/comp/board?comp=${COMP.id}${q}`, { now: COMP.closesAt + 3600000, ...o });
+  const text = await (await get()).text(), body = JSON.parse(text);
+  assert.deepEqual(body.rows.map(r => [r.name, r.ms, r.postedAt]), [['P1', 30000, 1001], ['P2', 31000, 1002], ['P3', 32000, COMP.closesAt + 5]]);
+  assert.deepEqual(Object.keys(body.rows[0]).sort(), ['ms', 'name', 'postedAt', 'splits', 'trace']);
+  assert.equal(body.track, COMP.track);
+  for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', '"id"', await dkOf(DEV)]) assert.ok(!text.includes(k), k);
+  const live = await (await get('&snapshot=1')).json();
+  assert.equal(live.source, 'live'); assert.deepEqual(live.rows.map(r => r.name), ['P1', 'P2']);
+  await e.KV.put(frozenKey(COMP.track), JSON.stringify([await row(9, 29000, DEV)]));
+  const fr = await (await get('&snapshot=1')).json();
+  assert.equal(fr.source, 'frozen'); assert.deepEqual(fr.rows.map(r => r.name), ['P9']);
+  assert.equal((await get('&snapshot=1', { now: NOW })).status, 400);
+  const no = await adm(e, 'GET', `/comp/board?comp=${COMP.id}`, { admin: false });
+  assert.equal(no.status, 403); assert.equal(await err(no), 'admin');
+  assert.equal((await handleCompApi(areq('GET', `/comp/board?comp=${COMP.id}`), e, { now: NOW })).status, 200, 'the default lookup: the track closed');
+});
+
+test('a board the writer cannot reach answers 503 board_busy with CORS on enter and entered (N4)', async () => {
+  const e = { KV: memKV(), BOARD_WRITER: 'do', RACE_ADMIN_TOKEN: ADMIN, WORLD: { fetch: async () => new Response('', { status: 503 }) } };
+  for (const r of [await enter(e, good()), await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { now: NOW, lookup })]) {
+    assert.equal(r.status, 503); assert.equal(await err(r), 'board_busy'); assert.equal(r.headers.get('access-control-allow-origin'), O);
+  }
+});
+
+test('name_held never stops a device correcting its entry under the name it entered with; it stops a new entry or a change to a held name (N6)', async () => {
+  const e = aenv();
+  assert.equal((await enter(e, good({ name: 'Enzo' }))).status, 200);
+  await putBoard(e, [await row(1, 30000, DEV2, { name: 'Enzo', key: 'enzo' }), await row(2, 31000, DEV2, { name: 'Held', key: 'held' })]);
+  assert.equal((await enter(e, good({ name: 'enzo', wallet: '$benryan' }), { fetchFn: handleFetch(), ip: '5.5.5.1' })).status, 200, 'a correction under its own name');
+  assert.equal(await err(await enter(e, good({ name: 'Held' }), { ip: '5.5.5.2' })), 'name_held', 'a change to a held name');
+  assert.equal(await err(await enter(e, good({ name: 'Enzo', device: 'c'.repeat(32) }), { ip: '5.5.5.3' })), 'name_held', 'a new entry');
+});
+
 test('standings stop at the top five eligible', async () => {
   const e = aenv();
   await putBoard(e, await Promise.all([1, 2, 3, 4, 5, 6, 7].map(n => row(n, 30000 + n, dev(n)))));

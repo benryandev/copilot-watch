@@ -178,6 +178,15 @@ async function joinRows(env, c, rows, { need, from = 0, reads = PAGE }) {
   return { out, others, skipped: others.length, next: null };
 }
 
+/** The board the organiser's routes read: with snapshot=1 the frozen copy, or the live board without rows posted at or after the
+ *  close (400 not_closed before the close); otherwise the live board. One board read, two with snapshot=1 and no frozen copy. */
+async function boardFor(env, c, url, now) {
+  if (url.searchParams.get('snapshot') !== '1') return { rows: await readBoard(env, c.track), sourceName: 'live' };
+  if (now < c.closesAt) return { error: 'not_closed' };
+  const frozen = await readFrozen(env, c.track);
+  return frozen ? { rows: frozen, sourceName: 'frozen' } : { rows: (await readBoard(env, c.track)).filter(r => r.at < c.closesAt), sourceName: 'live' };
+}
+
 async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const c = COMP, kv = env.KV;
   if (!isAdmin(req, env)) return json({ error: 'admin' }, 403, origin);
@@ -197,12 +206,9 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
     // without rows posted at or after the close (source 'live'). Before the close snapshot=1 answers 400 not_closed.
     const num = k => Math.max(0, Number.parseInt(url.searchParams.get(k), 10) || 0);
     const from = num('from'), found = num('found');
-    let source, sourceName = 'live';
-    if (url.searchParams.get('snapshot') === '1') {
-      if (now < c.closesAt) return json({ error: 'not_closed' }, 400, origin);
-      const frozen = await readFrozen(env, c.track);
-      if (frozen) { source = frozen; sourceName = 'frozen'; } else source = (await readBoard(env, c.track)).filter(r => r.at < c.closesAt);
-    } else source = await readBoard(env, c.track);
+    const b = await boardFor(env, c, url, now);
+    if (b.error) return json({ error: b.error }, 400, origin);
+    const { rows: source, sourceName } = b;
     const at = now;
     const j = await joinRows(env, c, source, { need: Math.max(0, c.top - found), from });
     const snap = url.searchParams.get('snapshot') === '1';
@@ -217,6 +223,14 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
       outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), splits: r.splits ?? null, trace: r.trace ?? null });
     }
     return json({ comp: c.id, track: c.track, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows, others: j.others }, 200, origin);
+  }
+
+  // The whole board for the lap review (round 2 N2): every row, public fields only, the same source rules as the standings
+  if (req.method === 'GET' && path === '/comp/board') {
+    const b = await boardFor(env, c, url, now);
+    if (b.error) return json({ error: b.error }, 400, origin);
+    const rows = b.rows.map(r => ({ name: r.name, ms: r.ms, postedAt: r.at, splits: r.splits ?? null, trace: r.trace ?? null }));
+    return json({ comp: c.id, track: c.track, at: now, ...(url.searchParams.get('snapshot') === '1' ? { source: b.sourceName } : {}), rows }, 200, origin);
   }
 
   if (path === '/comp/entries' && req.method === 'GET') {
@@ -239,7 +253,7 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   return json({ error: 'not_found' }, 404, origin);
 }
 
-const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/preview-key']);
+const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/preview-key', '/comp/board']);
 
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
 
@@ -257,6 +271,14 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
       throw e;
     }
   }
+  try { return await publicApi(req, env, url, { now, fetchFn, lookup, handleMs }, origin); } catch (e) { // the board read on enter and entered (round 2 N4)
+    if (e?.message === BOARD_BUSY) return json({ error: BOARD_BUSY }, 503, origin);
+    throw e;
+  }
+}
+
+async function publicApi(req, env, url, { now, fetchFn, lookup, handleMs }, origin) {
+  const kv = env.KV, c = COMP;
   const isEnter = req.method === 'POST' && url.pathname === '/comp/enter';
   const isEntered = req.method === 'GET' && url.pathname === '/comp/entered';
   if (!isEnter && !isEntered) return json({ error: 'not_found' }, 404, origin);
@@ -286,9 +308,12 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   if (!p.ok) return json({ error: p.error }, 400, origin);
   const { device, name, x, wallet, handle } = p.entry;
   const dk = await dkOf(device), key = entryKey(c, dk);
-  // A board name another device holds would have every lap refused name_taken later: say so now (one board read; minor 8)
-  if ((await readBoard(env, c.track)).some(r => r.key === name.toLowerCase() && r.dk && r.dk !== dk)) return json({ error: 'name_held' }, 409, origin);
   const existing = await kv.get(key);
+  // A board name another device holds would have every lap refused name_taken later: say so now (one board read; minor 8), for a
+  // new entry or a change of name only, so an entry can always be corrected under the name it has (round 2 N6)
+  let was = null;
+  try { was = existing === null ? null : JSON.parse(existing)?.name ?? null; } catch {}
+  if ((was === null || was.toLowerCase() !== name.toLowerCase()) && (await readBoard(env, c.track)).some(r => r.key === name.toLowerCase() && r.dk && r.dk !== dk)) return json({ error: 'name_held' }, 409, origin);
   if (now >= c.closesAt && existing === null) return json({ error: 'closed' }, 403, origin);
 
   // Limits are per network (IPv4 address, IPv6 /64). Stored saves are counted after the write, handle lookups before the call.

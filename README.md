@@ -162,18 +162,20 @@ unknown route does, and every `/race/` route as for a closed track, unless the r
 
 | Route | What |
 |---|---|
-| `POST /comp/enter` | Body `{comp, device, name, x, wallet, follows, adult, confirm?}`. A wallet given as an ADA handle (`$name`) is looked up at the handle service (5 s timeout) and answered `{ok: false, confirm: {handle, address}}` until the page sends that address back as `confirm`. Saved: `{ok: true, entered: true}`. Errors: 400 field codes, 403 `origin`/`closed`/`full` (100,000 entries), 404 `handle_unknown`, 409 `name_held` (the board name is held on the board by another device), 429 `rate`, 503 `handle_unavailable` (also past 5,000 handle lookups a UTC day across all visitors) / `board_busy`. |
+| `POST /comp/enter` | Body `{comp, device, name, x, wallet, follows, adult, confirm?}`. A wallet given as an ADA handle (`$name`) is looked up at the handle service (5 s timeout) and answered `{ok: false, confirm: {handle, address}}` until the page sends that address back as `confirm`. Saved: `{ok: true, entered: true}`. Errors: 400 field codes, 403 `origin`/`closed`/`full` (100,000 entries), 404 `handle_unknown`, 409 `name_held` (a new entry, or a change of name, to a board name another device holds on the board; a correction under the entry's own name is never refused), 429 `rate`, 503 `handle_unavailable` (also past 5,000 handle lookups a UTC day across all visitors) / `board_busy`. |
 | `GET /comp/entered?comp=&device=` | For this device's own entry `{entered: true, name, wallet, lap}`: the board name and the prize address elided (first 12 characters, an ellipsis, last 6), so the page can confirm the entry after a reload. Otherwise `{entered: false, lap}`. `lap` says whether a row on the board carries this device's key (one board read). Never the X handle, the ADA handle or the whole address; the device token is the only key. The token travels in the query string, so it reaches Cloudflare's invocation logs (the account owner's only). That is acceptable: the answer is `no-store` and never cached, and the token is a random number that unlocks only the device's own name and elided address. |
 | `GET /comp/standings?comp=` | Admin only. The board joined to entries until five eligible laps are found (35 entry reads a request: `truncated`, `next` and `nextFound` say where to go on with `from` and `found`). `snapshot=1` after the close reads the board as it stood at the close. Each row carries its entry, its splits and trace, and for a handle entry `handleNow` and `handleMoved`. `others` lists the rows walked without an entry (`name`, `ms`, `postedAt`, `splits`, `trace`), so a lap a copy may have come from is in the file the lap review reads. |
+| `GET /comp/board?comp=` | Admin only (works while the track is closed). Every row on the board as `{name, ms, postedAt, splits, trace}`, no private field, one board read; `snapshot=1` after the close as for the standings (the frozen copy, else the live board before the close; `source` says which). The lap review compares the laps it reviews with every row in it. |
 | `GET /comp/entries?comp=` | Admin only. Entries 35 at a time, with `cursor`. |
 | `DELETE /comp/entries?comp=` | Admin only. Deletes 35 a call; repeat until `done: true`, which also drops the board put aside at the close. |
 | `GET /comp/preview-key` | Admin only. The organiser's preview key and link (16 hex derived from the admin token: a new token makes a new key). |
 
 On `enzo-v1` each board row also keeps `dk`, a hash of the posting device's token (no address in it), so a lap stays tied to
 the entry when the device changes network, and a name held by one device is refused to another (`409 name_taken`). The row's
-`dk` never leaves the worker. A lap whose path matches a row another device posted (`src/path-match.js`: both ways, 95% of
-the samples within 0.3 m of the other path) is refused `409 copied_path`, checked inside the board's writer against the ten
-fastest rows and any within 2% of its time (at most 20). On `enzo-v1` the post budget, the five-row cap and the player key
+`dk` never leaves the worker. A lap whose path matches a row another device posted is refused `409 copied_path` (`src/path-match.js` `copyVerdict`: both
+ways 95% of the samples within 0.3 m, or half of its samples within 0.05 m, or a stretch of 200 m within 0.1 m), checked inside
+the board's writer against every row, after a 32-sample pre-filter. A copy of a lap that has since left the board cannot be
+detected. On `enzo-v1` the post budget, the five-row cap and the player key
 count an address by its network (IPv4 whole, IPv6 by its /64). The board's writer (copilot-world `Boards`) puts the board aside on the first post at or after
 the close; deploy copilot-world before or with this worker, or Enzo rows are stored without `dk` and the name lock is off.
 
