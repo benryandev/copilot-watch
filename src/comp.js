@@ -262,11 +262,14 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
     if (url.searchParams.get('comp') !== c.id) return json({ error: 'unknown_comp' }, 404, origin);
     if (!lookup(c.track)) return json({ error: 'closed_track' }, 404, origin);
     const device = parseDevice(url.searchParams.get('device'));
-    if (!device) return json({ entered: false }, 200, origin);
+    if (!device) return json({ entered: false, lap: false }, 200, origin);
     // The device's own entry: its board name and the prize address elided (the device token is the only key to it); never the
-    // X handle, the ADA handle or the whole address
-    const entry = await kv.get(entryKey(c, await dkOf(device)), 'json');
-    return json(entry ? { entered: true, name: entry.name, wallet: elide(entry.wallet) } : { entered: false }, 200, origin);
+    // X handle, the ADA handle or the whole address. And lap: whether a row on the board carries this device's key (one board
+    // read), so a device whose storage was cleared can see its laps no longer count for it (final review I3)
+    const dk = await dkOf(device);
+    const entry = await kv.get(entryKey(c, dk), 'json');
+    const lap = (await readBoard(env, c.track)).some(r => r.dk === dk);
+    return json(entry ? { entered: true, name: entry.name, wallet: elide(entry.wallet), lap } : { entered: false, lap }, 200, origin);
   }
 
   if (!RACE_ORIGINS.includes(origin)) return json({ error: 'origin' }, 403, origin);

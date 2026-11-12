@@ -284,11 +284,11 @@ test('no response carries dk, and only the confirm answer carries a wallet or ha
   await grab(await enter(e, good({ wallet: '$benryan' }), { fetchFn: async () => { throw new Error('x'); }, handleMs: 20 })); // 503
   await grab(await enter(e, good({ device: DEV2 }), { now: COMP.payAt })); // closed
   await grab(await enter(e, good({ comp: 'nope' }))); // unknown_comp
-  await e.KV.put(countKey(COMP), '5000');
+  await e.KV.put(countKey(COMP), '100000');
   await grab(await enter(e, good({ device: 'c'.repeat(32) }))); // full
   for (let i = 0; i < 11; i++) await grab(await enter(e, good({ name: 'R' + i }), { ip: '3.3.3.3' })); // up to the 429
   const own = await (await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { lookup })).text(); // the one exception: the device's own entry, its address elided
-  assert.deepEqual(Object.keys(JSON.parse(own)).sort(), ['entered', 'name', 'wallet']);
+  assert.deepEqual(Object.keys(JSON.parse(own)).sort(), ['entered', 'lap', 'name', 'wallet']);
   assert.equal(JSON.parse(own).wallet, elide(FIX.benryan));
   assert.ok(!own.includes(FIX.benryan) && !own.includes(dk) && !own.includes('enzo_f') && !/"handle"|\$benryan/.test(own), own);
   await grab(await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV2}`), e, { lookup }));
@@ -310,6 +310,20 @@ const dev = n => String(n).padStart(32, '0');
 const row = async (n, ms, device, over = {}) => ({ id: 'r' + n, name: 'P' + n, key: 'p' + n, ipk: 'ipk' + n, ak: 'ak' + n, ms, splits: [ms], trace: [[0, 0]], at: 1000 + n, ...(device ? { dk: await dkOf(device) } : {}), ...over });
 const seedEntry = async (e, device, over = {}) => e.KV.put(entryKey(COMP, await dkOf(device)), JSON.stringify({ name: 'N', x: 'xx', wallet: FIX.benryan, handle: null, at: 5, ...over }), { expiration: COMP.expiresAt / 1000 });
 const putBoard = (e, rows) => e.KV.put(boardKey(COMP.track), JSON.stringify(rows));
+
+test('entered also answers lap: whether a row on the board carries this device\'s key, with one board read (I3)', async () => {
+  const e = aenv();
+  const get = async (device, o = {}) => (await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${device}`), e, { now: NOW, lookup, ...o })).json();
+  await enter(e, good());
+  assert.deepEqual(await get(DEV), { entered: true, name: 'Enzo', wallet: elide(FIX.benryan), lap: false });
+  await putBoard(e, [await row(1, 30000, DEV2), await row(2, 31000, DEV)]);
+  let reads = 0; const kv = e.KV, get0 = kv.get.bind(kv);
+  kv.get = (k, ...a) => { if (k === boardKey(COMP.track)) reads++; return get0(k, ...a); };
+  assert.equal((await get(DEV)).lap, true);
+  assert.equal(reads, 1);
+  assert.deepEqual(await get(DEV2), { entered: false, lap: true }, 'a lap without an entry');
+  assert.deepEqual(await get('nope'), { entered: false, lap: false });
+});
 
 test('admin routes answer 403 admin without the header, and work on a closed track', async () => {
   const e = aenv();
@@ -665,17 +679,17 @@ test('elide keeps the first 12 characters, an ellipsis and the last 6, as the pa
 test('entered answers the device its own board name and elided address, and nothing more', async () => {
   const e = env();
   await enter(e, good());
-  assert.deepEqual(await enteredBody(e, DEV), { entered: true, name: 'Enzo', wallet: elide(FIX.benryan) });
+  assert.deepEqual(await enteredBody(e, DEV), { entered: true, name: 'Enzo', wallet: elide(FIX.benryan), lap: false });
 });
 test('a handle entry answers the resolved address elided, never the handle or the X handle', async () => {
   const e = env();
   await enter(e, good({ wallet: '$benryan', confirm: FIX.benryan }), { fetchFn: handleFetch() });
   const b = await enteredBody(e, DEV);
-  assert.deepEqual(b, { entered: true, name: 'Enzo', wallet: elide(FIX.benryan) });
+  assert.deepEqual(b, { entered: true, name: 'Enzo', wallet: elide(FIX.benryan), lap: false });
   assert.ok(!JSON.stringify(b).includes('benryan"') && !JSON.stringify(b).includes('enzo_f'));
 });
-test('a wrong or malformed device answers entered false and nothing else', async () => {
+test('a wrong or malformed device answers entered false and lap false, and nothing else', async () => {
   const e = env();
   await enter(e, good());
-  for (const d of [DEV2, 'zzz', '', 'g'.repeat(32), 'a'.repeat(31)]) assert.deepEqual(await enteredBody(e, d), { entered: false }, d);
+  for (const d of [DEV2, 'zzz', '', 'g'.repeat(32), 'a'.repeat(31)]) assert.deepEqual(await enteredBody(e, d), { entered: false, lap: false }, d);
 });
