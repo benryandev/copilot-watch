@@ -174,7 +174,7 @@ On `enzo-v1` each board row also keeps `dk`, a hash of the posting device's toke
 the entry when the device changes network, and a name held by one device is refused to another (`409 name_taken`). The row's
 `dk` never leaves the worker. A lap whose path matches a row another device posted is refused `409 copied_path` (`src/path-match.js` `copyVerdict`: both
 ways 95% of the samples within 0.3 m, or half of its samples within 0.05 m, or a stretch of 200 m within 0.1 m), checked inside
-the board's writer against every row, after a 32-sample pre-filter. A copy of a lap that has since left the board cannot be
+the board's writer against every row with the full comparison (the refusal's log line names the signal, its value and the matched rank). A copy of a lap that has since left the board cannot be
 detected. On `enzo-v1` the post budget, the five-row cap and the player key
 count an address by its network (IPv4 whole, IPv6 by its /64). The board's writer (copilot-world `Boards`) puts the board aside on the first post at or after
 the close; deploy copilot-world before or with this worker, or Enzo rows are stored without `dk` and the name lock is off.
