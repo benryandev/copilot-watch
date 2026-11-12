@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { COMP, parseEntry, parseHandle, netOf, dkOf, entryKey, countKey, resolveHandle, handleCompApi } from '../src/comp.js';
+import { COMP, parseEntry, parseHandle, netOf, dkOf, entryKey, countKey, resolveHandle, handleCompApi, elide } from '../src/comp.js';
 import { RACE_ORIGINS, hashHex } from '../src/race.js';
 import { openTracks } from '../src/race-tracks.js';
 import registry from '../src/tracks.json' with { type: 'json' };
@@ -273,7 +273,11 @@ test('no response carries dk, and only the confirm answer carries a wallet or ha
   await e.KV.put(countKey(COMP), '5000');
   await grab(await enter(e, good({ device: 'c'.repeat(32) }))); // full
   for (let i = 0; i < 11; i++) await grab(await enter(e, good({ name: 'R' + i }), { ip: '3.3.3.3' })); // up to the 429
-  await grab(await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { lookup }));
+  const own = await (await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { lookup })).text(); // the one exception: the device's own entry, its address elided
+  assert.deepEqual(Object.keys(JSON.parse(own)).sort(), ['entered', 'name', 'wallet']);
+  assert.equal(JSON.parse(own).wallet, elide(FIX.benryan));
+  assert.ok(!own.includes(FIX.benryan) && !own.includes(dk) && !own.includes('enzo_f') && !/"handle"|\$benryan/.test(own), own);
+  await grab(await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV2}`), e, { lookup }));
   await grab(await handleCompApi(req('GET', '/comp/nothing'), e, { lookup }));
   for (const b of bodies) {
     assert.ok(!b.includes(dk), b); assert.ok(!/"dk"/.test(b), b);
@@ -623,4 +627,28 @@ test('an empty preview header with no token configured, and an open track with a
   assert.equal(r.status, 404); assert.equal(await err(r), 'unknown_track');
   const e = penv(), a = await wf(e, 'GET', '/race/top?track=lagoon-v2'), b = await wf(e, 'GET', '/race/top?track=lagoon-v2', { hdr: k });
   assert.equal(await a.text(), await b.text()); assert.equal(a.status, b.status);
+});
+
+// Task 9 blind read: after a reload the sheet confirms the entry and where the prize goes, from the worker (the page keeps only a flag)
+const enteredBody = async (e, device) => (await handleCompApi(req('GET', `/comp/entered?comp=${COMP.id}&device=${device}`), e, { now: NOW, lookup })).json();
+test('elide keeps the first 12 characters, an ellipsis and the last 6, as the page does', () => {
+  assert.equal(elide(FIX.benryan), FIX.benryan.slice(0, 12) + '…' + FIX.benryan.slice(-6));
+  assert.equal(elide('addr1short'), 'addr1short');
+});
+test('entered answers the device its own board name and elided address, and nothing more', async () => {
+  const e = env();
+  await enter(e, good());
+  assert.deepEqual(await enteredBody(e, DEV), { entered: true, name: 'Enzo', wallet: elide(FIX.benryan) });
+});
+test('a handle entry answers the resolved address elided, never the handle or the X handle', async () => {
+  const e = env();
+  await enter(e, good({ wallet: '$benryan', confirm: FIX.benryan }), { fetchFn: handleFetch() });
+  const b = await enteredBody(e, DEV);
+  assert.deepEqual(b, { entered: true, name: 'Enzo', wallet: elide(FIX.benryan) });
+  assert.ok(!JSON.stringify(b).includes('benryan"') && !JSON.stringify(b).includes('enzo_f'));
+});
+test('a wrong or malformed device answers entered false and nothing else', async () => {
+  const e = env();
+  await enter(e, good());
+  for (const d of [DEV2, 'zzz', '', 'g'.repeat(32), 'a'.repeat(31)]) assert.deepEqual(await enteredBody(e, d), { entered: false }, d);
 });

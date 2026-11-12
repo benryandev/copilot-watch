@@ -161,7 +161,7 @@ preview key (`x-race-preview`) or the admin header (`x-race-admin`, which opens 
 | Route | What |
 |---|---|
 | `POST /comp/enter` | Body `{comp, device, name, x, wallet, follows, adult, confirm?}`. A wallet given as an ADA handle (`$name`) is looked up at the handle service (5 s timeout) and answered `{ok: false, confirm: {handle, address}}` until the page sends that address back as `confirm`. Saved: `{ok: true, entered: true}`. Errors: 400 field codes, 403 `origin`/`closed`/`full`, 404 `handle_unknown`, 429 `rate`, 503 `handle_unavailable`/`board_busy`. |
-| `GET /comp/entered?comp=&device=` | `{entered}` for this device. Nothing else about the entry. |
+| `GET /comp/entered?comp=&device=` | For this device's own entry `{entered: true, name, wallet}`: the board name and the prize address elided (first 12 characters, an ellipsis, last 6), so the page can confirm the entry after a reload. Otherwise `{entered: false}`. Never the X handle, the ADA handle or the whole address; the device token is the only key. |
 | `GET /comp/standings?comp=` | Admin only. The board joined to entries until five eligible laps are found (35 entry reads a request: `truncated`, `next` and `nextFound` say where to go on with `from` and `found`). `snapshot=1` after the close reads the board as it stood at the close. Each row carries its entry, its splits and trace, and for a handle entry `handleNow` and `handleMoved`. |
 | `GET /comp/entries?comp=` | Admin only. Entries 35 at a time, with `cursor`. |
 | `DELETE /comp/entries?comp=` | Admin only. Deletes 35 a call; repeat until `done: true`, which also drops the board put aside at the close. |

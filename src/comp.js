@@ -29,6 +29,9 @@ export async function previewOk(req, env) {
   return !!k && safeEqual(req.headers.get(PREVIEW_HEADER), k);
 }
 
+/** An address shown short, as the page's comp-math.js elide shows it: the first 12 characters, an ellipsis and the last 6. */
+export const elide = a => (a.length <= 19 ? a : a.slice(0, 12) + '…' + a.slice(-6));
+
 /** The competition whose track this is, or null. */
 export const compFor = trackId => (trackId === COMP.track ? COMP : null);
 
@@ -254,7 +257,10 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
     if (!lookup(c.track)) return json({ error: 'closed_track' }, 404, origin);
     const device = parseDevice(url.searchParams.get('device'));
     if (!device) return json({ entered: false }, 200, origin);
-    return json({ entered: (await kv.get(entryKey(c, await dkOf(device)))) !== null }, 200, origin);
+    // The device's own entry: its board name and the prize address elided (the device token is the only key to it); never the
+    // X handle, the ADA handle or the whole address
+    const entry = await kv.get(entryKey(c, await dkOf(device)), 'json');
+    return json(entry ? { entered: true, name: entry.name, wallet: elide(entry.wallet) } : { entered: false }, 200, origin);
   }
 
   if (!RACE_ORIGINS.includes(origin)) return json({ error: 'origin' }, 403, origin);
