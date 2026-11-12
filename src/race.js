@@ -308,7 +308,8 @@ function announceRecord(env, rec, waitUntil) {
 // The boards' writer when it is on (boards.js), else KV
 export const readBoard = (env, track) => (boardsOn(env) ? remoteBoards(env).read(boardKey(track)) : getBoard(env.KV, track));
 /** The rows frozen at the close, or null when nobody has posted since. */
-export const readFrozen = (env, track) => (boardsOn(env) ? remoteBoards(env).raceFrozen(track) : env.KV.get(frozenKey(track), 'json'));
+// On the Durable Object path, with no copy in the object, the one the KV fallback wrote while the writer was off (final review minor 3)
+export const readFrozen = async (env, track) => (boardsOn(env) ? (await remoteBoards(env).raceFrozen(track)) ?? (await env.KV.get(frozenKey(track), 'json')) : env.KV.get(frozenKey(track), 'json'));
 export const dropFrozen = (env, track) => (boardsOn(env) ? remoteBoards(env).raceUnfreeze(track) : env.KV.delete(frozenKey(track)));
 
 export async function handleRaceApi(req, env, opts = {}) {
@@ -376,7 +377,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
     }
     console.log('race post', JSON.stringify({ name: p.entry.name, ms: p.entry.ms, rank, best }));
     if (rank === 1 && best && !preview && raceTrack(p.entry.track)) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
-    await countEvent(kv, p.entry.track, 'post', ip, now);
+    if (!preview) await countEvent(kv, p.entry.track, 'post', ip, now); // the organiser's preview laps stay out of the funnel
     return json({ ok: true, rank, best, top: pub(rows) }, 200, origin);
   }
 

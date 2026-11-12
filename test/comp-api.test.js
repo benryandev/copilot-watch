@@ -43,22 +43,22 @@ test('refusals come in the specified order', async () => {
   assert.equal(r.status, 403); assert.equal(await err(r), 'origin');
   r = await enter(e, '{nope'); assert.equal(r.status, 400); assert.equal(await err(r), 'bad_json');
   r = await enter(e, good({ comp: 'other' })); assert.equal(r.status, 404); assert.equal(await err(r), 'unknown_comp');
-  r = await handleCompApi(req('POST', '/comp/enter', { body: good() }), e, { now: NOW }); // default lookup: closed
-  assert.equal(r.status, 404); assert.equal(await err(r), 'closed_track');
+  r = await handleCompApi(req('POST', '/comp/enter', { body: good() }), e, { now: NOW }); // default lookup: closed, answered as an unknown route
+  assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
   r = await enter(e, good(), { now: COMP.payAt }); assert.equal(r.status, 403); assert.equal(await err(r), 'closed');
   r = await enter(e, good({ name: '' })); assert.equal(r.status, 400); assert.equal(await err(r), 'bad_name');
   r = await enter(e, good({ follows: false })); assert.equal(await err(r), 'no_follow');
   assert.equal(await e.KV.get(countKey(COMP)), null);
 });
 
-test('closed track answers 404 closed_track on every /comp/ route, default lookup', async () => {
+test('closed track answers 404 not_found on every /comp/ route, default lookup, as for a route that does not exist', async () => {
   const e = env();
-  for (const [m, p, body] of [['POST', '/comp/enter', good()], ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`]]) {
+  for (const [m, p, body] of [['POST', '/comp/enter', good()], ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`], ['GET', `/comp/standings?comp=${COMP.id}`], ['GET', '/comp/nothing']]) {
     const r = await handleCompApi(req(m, p, { body }), e, { now: NOW });
-    assert.equal(r.status, 404); assert.equal(await err(r), 'closed_track');
+    assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
   }
   const r = await handler.fetch(req('POST', '/comp/enter', { body: good() }), e, { waitUntil() {} });
-  assert.equal(r.status, 404); assert.equal(await err(r), 'closed_track');
+  assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
 });
 
 test('OPTIONS preflight answers as the race routes do', async () => {
@@ -389,7 +389,7 @@ test('handleMoved is true only when the handle resolves elsewhere; a failed look
 });
 
 // ---- Task 4 fix round 1 ----
-import { handleRaceApi, getBoard } from '../src/race.js';
+import { handleRaceApi, getBoard, getStats } from '../src/race.js';
 import { Boards } from '../src/boards-do.js';
 import worldWorker from '../src/world-worker.js';
 import { RACE_TRACKS } from '../src/race-tracks.js';
@@ -574,6 +574,38 @@ test('previewKey is 16 hex, null without a token, differs by token, and is neith
   assert.equal(await previewOk(wreq('GET', '/x', { hdr: k }), {}), false);
 });
 
+test('a preview post on the closed track is not counted in the funnel (minor 5)', async () => {
+  const e = { KV: memKV() };
+  const r = await handleRaceApi(new Request('https://w/race/time', { method: 'POST', headers: { origin: O, 'content-type': 'application/json', 'cf-connecting-ip': '5.5.5.5' }, body: JSON.stringify(lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV })) }), e, { now: NOW, lookup, preview: true });
+  assert.equal(r.status, 200);
+  assert.deepEqual((await getStats(e.KV, 'enzo-v1', 1, NOW))[0].post ?? 0, 0);
+});
+
+test('an entry under a name another device holds on the board is refused name_held; the holder may enter it (minor 8)', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, DEV2, { name: 'Enzo', key: 'enzo' })]);
+  const r = await enter(e, good({ name: ' enzo ' }));
+  assert.equal(r.status, 409); assert.equal(await err(r), 'name_held');
+  assert.equal(await e.KV.get(countKey(COMP)), null, 'nothing stored');
+  assert.equal((await enter(e, good({ device: DEV2 }))).status, 200);
+});
+
+test('end to end: a lap through /race/time and an entry through /comp/enter with one token join in the standings (minor 10)', async () => {
+  const e = aenv();
+  assert.equal((await rpost(e, lapOf(E1, 'enzo-v1', 'Joined', 47200, { device: DEV.toUpperCase() }), NOW)).status, 200);
+  assert.equal((await enter(e, good({ name: 'Joined' }))).status, 200);
+  const body = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`)).json();
+  assert.deepEqual(body.rows.map(r => [r.name, r.eligible, r.entry.wallet]), [['Joined', true, FIX.benryan]]);
+});
+
+test('Durable Object path: with no frozen copy in the object, snapshot=1 reads the one the KV fallback wrote (minor 3)', async () => {
+  const e = doEnv();
+  await e.KV.put(frozenKey(COMP.track), JSON.stringify([await row(1, 30000, DEV)]));
+  await seedEntry(e, DEV);
+  const snap = await standings(e, '&snapshot=1');
+  assert.equal(snap.source, 'frozen'); assert.deepEqual(snap.rows.map(r => r.name), ['P1']);
+});
+
 test('without a valid key the closed track answers exactly as today; with it every route works', async () => {
   const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
   const lap = lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV });
@@ -581,8 +613,11 @@ test('without a valid key the closed track answers exactly as today; with it eve
     ['GET', '/race/top?track=enzo-v1', undefined, 404, 'unknown_track'],
     ['GET', '/race/ghost?track=enzo-v1', undefined, 404, 'unknown_track'],
     ['POST', '/race/time', lap, 400, 'unknown_track'],
-    ['POST', '/comp/enter', good(), 404, 'closed_track'],
-    ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, undefined, 404, 'closed_track'],
+    ['POST', '/comp/enter', good(), 404, 'not_found'], // minor 6: every /comp/ route answers the generic not_found while the track is closed
+    ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, undefined, 404, 'not_found'],
+    ['GET', '/comp/entered?comp=nope', undefined, 404, 'not_found'],
+    ['GET', `/comp/standings?comp=${COMP.id}`, undefined, 404, 'not_found'],
+    ['GET', '/comp/preview-key', undefined, 404, 'not_found'],
   ];
   for (const [label, hdr, env] of [['none', undefined, penv()], ['wrong', 'f'.repeat(16), penv()], ['empty', '', penv()], ['no token', k, { KV: memKV() }]]) {
     for (const [m, p, body, status, code] of calls) {
@@ -617,7 +652,7 @@ test('GET /comp/preview-key needs the admin header and is the only place the key
   const logs = [], orig = [console.log, console.warn]; console.log = console.warn = (...a) => logs.push(a.join(' '));
   try {
     const no = await wf(e, 'GET', '/comp/preview-key');
-    assert.equal(no.status, 403); assert.ok(!(await no.text()).includes(k));
+    assert.equal(no.status, 404); assert.ok(!(await no.text()).includes(k)); // closed track, no header: not_found (minor 6)
     assert.equal((await wf(e, 'GET', '/comp/preview-key', { hdr: k })).status, 403, 'the preview key is not admin');
     const r = await wf(e, 'GET', '/comp/preview-key', { admin: true });
     assert.equal(r.status, 200);

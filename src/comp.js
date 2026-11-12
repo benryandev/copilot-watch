@@ -9,7 +9,7 @@ export const COMP = Object.freeze({
   track: 'enzo-v1',
   closesAt: Date.parse('2026-12-24T00:00:00Z'), // new entries stop
   payAt: Date.parse('2026-12-25T00:00:00Z'), // corrections stop
-  expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries and the frozen board expire
+  expiresAt: Date.parse('2027-01-31T00:00:00Z'), // entries expire, and the frozen board on the KV path (in the Durable Object it stays until the last DELETE /comp/entries)
   top: 5,
   maxEntries: 100000, // a ceiling one person cannot fill from a few networks in an afternoon (final review I2)
   savesPerDay: 10, // stored saves per network per day
@@ -248,6 +248,9 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV, c = COMP;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
+  // While the track is closed, without the preview key or the admin header every route answers as an unknown one, so a prober
+  // learns nothing from /comp/ (final review minor 6)
+  if (!lookup(c.track) && !isAdmin(req, env)) return json({ error: 'not_found' }, 404, origin);
   if (ADMIN_PATHS.has(url.pathname)) {
     try { return await adminApi(req, env, url, { now, fetchFn, handleMs }, origin); } catch (e) {
       if (e?.message === BOARD_BUSY) return json({ error: BOARD_BUSY }, 503, origin);
@@ -282,7 +285,9 @@ export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetc
   const p = parseEntry(body);
   if (!p.ok) return json({ error: p.error }, 400, origin);
   const { device, name, x, wallet, handle } = p.entry;
-  const key = entryKey(c, await dkOf(device));
+  const dk = await dkOf(device), key = entryKey(c, dk);
+  // A board name another device holds would have every lap refused name_taken later: say so now (one board read; minor 8)
+  if ((await readBoard(env, c.track)).some(r => r.key === name.toLowerCase() && r.dk && r.dk !== dk)) return json({ error: 'name_held' }, 409, origin);
   const existing = await kv.get(key);
   if (now >= c.closesAt && existing === null) return json({ error: 'closed' }, 403, origin);
 
