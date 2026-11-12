@@ -153,8 +153,8 @@ Nothing goes live from here: an approved project is added by hand to copilot-che
 
 ## Competition (Circuito Enzo)
 
-A fastest-lap competition on `enzo-v1` (`src/comp.js`, id `enzo-2026`): new entries until 00:00 UTC 24 December 2026,
-corrections until 00:00 UTC 25 December, entries kept until 31 January 2027. The board as it stood at the close is kept until
+A fastest-lap competition on `enzo-v1` (`src/comp.js`, id `enzo-2026`): new entries until 00:00 UTC 16 December 2026,
+corrections until 00:00 UTC 17 December, entries kept until 31 January 2027. The board as it stood at the close is kept until
 then on the KV path; in the board's writer (copilot-world's Durable Object) it has no expiry and stays until the last
 `DELETE /comp/entries` drops it. While `enzo-v1` is in `CLOSED_TRACKS` every `/comp/` route answers `404 not_found`, as an
 unknown route does, and every `/race/` route as for a closed track, unless the request carries the organiser's preview key

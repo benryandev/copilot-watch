@@ -14,8 +14,8 @@ const swap = (s, i) => s.slice(0, i) + (s[i] === 'q' ? 'p' : 'q') + s.slice(i + 
 test('COMP holds the competition values and is frozen', () => {
   assert.equal(COMP.id, 'enzo-2026');
   assert.equal(COMP.track, 'enzo-v1');
-  assert.equal(COMP.closesAt, Date.parse('2026-12-24T00:00:00Z'));
-  assert.equal(COMP.payAt, Date.parse('2026-12-25T00:00:00Z'));
+  assert.equal(COMP.closesAt, Date.parse('2026-12-16T00:00:00Z'));
+  assert.equal(COMP.payAt, Date.parse('2026-12-17T00:00:00Z'));
   assert.equal(COMP.expiresAt, Date.parse('2027-01-31T00:00:00Z'));
   assert.equal(COMP.top, 5);
   assert.equal(COMP.maxEntries, 100000); assert.equal(COMP.lookupsPerDayAll, 5000);
