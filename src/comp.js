@@ -235,7 +235,7 @@ const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/preview-
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
 
 /** Routes under /comp/. `lookup` and `fetchFn` are for tests; they are never read from the request. */
-export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetch, lookup = raceTrack, handleMs = 5000, preview = false } = {}) {
+export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetch, lookup = raceTrack, handleMs = 5000, preview = false } = {}) { // `preview` is accepted so the worker can pass one option set to both handlers; the open lookup does the work here
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV, c = COMP;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });

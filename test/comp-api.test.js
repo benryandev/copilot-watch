@@ -587,3 +587,38 @@ test('the preflight for an allowed origin lists the preview header on /race/ and
     assert.equal(r.status, 204); assert.ok(r.headers.get('access-control-allow-headers').split(',').map(s => s.trim()).includes(PREVIEW_HEADER), path);
   }
 });
+
+// ---- Task 4b fix: the admin header alone reaches the closed track's cleanup routes ----
+test('the admin header alone opens enzo-v1 for the cleanup routes; the public view is unchanged', async () => {
+  const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+  const e = penv();
+  assert.equal((await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: k })).status, 200);
+  const adminTop = await wf(e, 'GET', '/race/top?track=enzo-v1', { admin: true });
+  assert.equal(adminTop.status, 200);
+  const all = (await adminTop.json()).all; assert.equal(all.length, 1);
+  const stats = await wf(e, 'GET', '/race/stats?track=enzo-v1', { admin: true });
+  assert.equal(stats.status, 200);
+  for (const p of ['/race/top?track=enzo-v1', '/race/ghost?track=enzo-v1', '/race/stats?track=enzo-v1']) {
+    const r = await wf(e, 'GET', p);
+    assert.ok([403, 404].includes(r.status), p); // public (no headers): as before
+  }
+  assert.equal((await wf(e, 'GET', '/race/top?track=enzo-v1')).status, 404);
+  const del = await wf(e, 'DELETE', '/race/time', { body: { track: 'enzo-v1', id: all[0].id }, admin: true });
+  assert.equal(del.status, 200); assert.equal((await del.json()).removed, 1);
+  assert.equal(JSON.parse(await e.KV.get(boardKey('enzo-v1'))).length, 0);
+  // admin alone may also post; it is the admin, and the record announcement is not suppressed (only the preview key suppresses it)
+  const w = { calls: 0 }; const e2 = penv({ WORLD: { fetch: async () => { w.calls++; return new Response('{}'); } } });
+  assert.equal((await wf(e2, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Adm', 47200, { device: DEV }), admin: true })).status, 200);
+  assert.equal(w.calls, 1);
+  // a wrong admin header gets nothing
+  const bad = await handler.fetch(new Request('https://w/race/top?track=enzo-v1', { headers: { origin: O, [RACE_ADMIN_HEADER]: 'nope' } }), e, { waitUntil() {} });
+  assert.equal(bad.status, 404);
+});
+
+test('an empty preview header with no token configured, and an open track with and without the key', async () => {
+  const none = { KV: memKV() }, k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+  const r = await wf(none, 'GET', '/race/top?track=enzo-v1', { hdr: '' });
+  assert.equal(r.status, 404); assert.equal(await err(r), 'unknown_track');
+  const e = penv(), a = await wf(e, 'GET', '/race/top?track=lagoon-v2'), b = await wf(e, 'GET', '/race/top?track=lagoon-v2', { hdr: k });
+  assert.equal(await a.text(), await b.text()); assert.equal(a.status, b.status);
+});

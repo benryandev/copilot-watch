@@ -4,7 +4,7 @@ import { handleDiscord } from './discord.js';
 import { poll } from './poll.js';
 import { handlePaperApi } from './paper.js';
 import { dailyPaper } from './paper-daily.js';
-import { handleRaceApi, PREVIEW_HEADER } from './race.js';
+import { handleRaceApi, PREVIEW_HEADER, RACE_ADMIN_HEADER, isAdmin } from './race.js';
 import { handleCompApi, previewOk } from './comp.js';
 import { openTracks } from './race-tracks.js';
 import registry from './tracks.json' with { type: 'json' };
@@ -22,8 +22,11 @@ export default {
     if (pathname.startsWith('/api/paper')) return handlePaperApi(req, env);
     if (pathname.startsWith('/race/') || pathname.startsWith('/comp/')) {
       const open = req.headers.has(PREVIEW_HEADER) && (await previewOk(req, env)); // hashed only when the header is there
-      if (pathname.startsWith('/race/')) return handleRaceApi(req, env, { waitUntil: p => ctx.waitUntil(p), ...(open ? { lookup: previewLookup, preview: true } : {}) });
-      return handleCompApi(req, env, open ? { lookup: previewLookup, preview: true } : {});
+      // A valid admin header also opens the closed track (its cleanup routes), without the preview flag; checked only when that header is present
+      const admin = !open && req.headers.has(RACE_ADMIN_HEADER) && isAdmin(req, env);
+      const opts = open ? { lookup: previewLookup, preview: true } : admin ? { lookup: previewLookup } : {};
+      if (pathname.startsWith('/race/')) return handleRaceApi(req, env, { waitUntil: p => ctx.waitUntil(p), ...opts });
+      return handleCompApi(req, env, opts);
     }
     if (pathname.startsWith('/arcade/')) return handleArcadeApi(req, env);
     if (pathname === '/submit' || pathname.startsWith('/submit/')) return handleSubmitApi(req, env);
