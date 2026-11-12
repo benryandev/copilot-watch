@@ -357,7 +357,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       return json({ error }, 409, origin);
     }
     console.log('race post', JSON.stringify({ name: p.entry.name, ms: p.entry.ms, rank, best }));
-    if (rank === 1 && best && !preview) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
+    if (rank === 1 && best && !preview && raceTrack(p.entry.track)) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
     await countEvent(kv, p.entry.track, 'post', ip, now);
     return json({ ok: true, rank, best, top: pub(rows) }, 200, origin);
   }

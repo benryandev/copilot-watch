@@ -606,10 +606,10 @@ test('the admin header alone opens enzo-v1 for the cleanup routes; the public vi
   const del = await wf(e, 'DELETE', '/race/time', { body: { track: 'enzo-v1', id: all[0].id }, admin: true });
   assert.equal(del.status, 200); assert.equal((await del.json()).removed, 1);
   assert.equal(JSON.parse(await e.KV.get(boardKey('enzo-v1'))).length, 0);
-  // admin alone may also post; it is the admin, and the record announcement is not suppressed (only the preview key suppresses it)
+  // admin alone may also post; it is the admin, but a closed track never announces a record
   const w = { calls: 0 }; const e2 = penv({ WORLD: { fetch: async () => { w.calls++; return new Response('{}'); } } });
   assert.equal((await wf(e2, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Adm', 47200, { device: DEV }), admin: true })).status, 200);
-  assert.equal(w.calls, 1);
+  assert.equal(w.calls, 0);
   // a wrong admin header gets nothing
   const bad = await handler.fetch(new Request('https://w/race/top?track=enzo-v1', { headers: { origin: O, [RACE_ADMIN_HEADER]: 'nope' } }), e, { waitUntil() {} });
   assert.equal(bad.status, 404);
