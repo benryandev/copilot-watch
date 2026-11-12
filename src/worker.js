@@ -4,10 +4,15 @@ import { handleDiscord } from './discord.js';
 import { poll } from './poll.js';
 import { handlePaperApi } from './paper.js';
 import { dailyPaper } from './paper-daily.js';
-import { handleRaceApi } from './race.js';
-import { handleCompApi } from './comp.js';
+import { handleRaceApi, PREVIEW_HEADER } from './race.js';
+import { handleCompApi, previewOk } from './comp.js';
+import { openTracks } from './race-tracks.js';
+import registry from './tracks.json' with { type: 'json' };
 import { handleSubmitApi } from './submit.js';
 import { handleArcadeApi } from './arcade.js';
+
+const everyTrack = openTracks(registry, []); // the organiser's preview opens the closed track
+const previewLookup = id => (Object.hasOwn(everyTrack, id) ? everyTrack[id] : null);
 
 export default {
   async fetch(req, env, ctx) {
@@ -15,8 +20,11 @@ export default {
     if (req.method === 'POST' && pathname === '/telegram') return handleTelegram(req, env, ctx);
     if (req.method === 'POST' && pathname === '/discord') return handleDiscord(req, env, ctx);
     if (pathname.startsWith('/api/paper')) return handlePaperApi(req, env);
-    if (pathname.startsWith('/race/')) return handleRaceApi(req, env, { waitUntil: p => ctx.waitUntil(p) });
-    if (pathname.startsWith('/comp/')) return handleCompApi(req, env);
+    if (pathname.startsWith('/race/') || pathname.startsWith('/comp/')) {
+      const open = req.headers.has(PREVIEW_HEADER) && (await previewOk(req, env)); // hashed only when the header is there
+      if (pathname.startsWith('/race/')) return handleRaceApi(req, env, { waitUntil: p => ctx.waitUntil(p), ...(open ? { lookup: previewLookup, preview: true } : {}) });
+      return handleCompApi(req, env, open ? { lookup: previewLookup, preview: true } : {});
+    }
     if (pathname.startsWith('/arcade/')) return handleArcadeApi(req, env);
     if (pathname === '/submit' || pathname.startsWith('/submit/')) return handleSubmitApi(req, env);
     if (pathname === '/health') return new Response('ok');

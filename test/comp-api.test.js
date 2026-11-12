@@ -503,3 +503,87 @@ test('the snapshot route and the snapshot cron are gone', async () => {
   await handler.scheduled({ cron: '0 0 24 12 *' }, { KV: memKV() }, { waitUntil: p => { jobs.push(p); Promise.resolve(p).catch(() => {}); } });
   assert.equal(jobs.length, 1); // goes to the poll like any unknown cron; no snapshot code remains
 });
+
+// ---- Task 4b: the organiser's preview key ----
+import { previewKey, previewOk, PREVIEW_HEADER } from '../src/comp.js';
+
+const PTOK = 'preview-admin-token-xyz';
+const penv = (o = {}) => ({ KV: memKV(), RACE_ADMIN_TOKEN: PTOK, ...o });
+const wreq = (method, path, { body, hdr, admin = false, ip = '5.5.5.5' } = {}) => new Request(`https://w${path}`, {
+  method, headers: { origin: O, 'content-type': 'application/json', 'cf-connecting-ip': ip, ...(hdr !== undefined ? { [PREVIEW_HEADER]: hdr } : {}), ...(admin ? { [RACE_ADMIN_HEADER]: PTOK } : {}) },
+  ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+const wf = (e, ...a) => handler.fetch(wreq(...a), e, { waitUntil() {} });
+const sha24 = async s => hashHex(s);
+
+test('previewKey is 16 hex, null without a token, differs by token, and is neither the token nor a prefix of its plain hash', async () => {
+  const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+  assert.match(k, /^[0-9a-f]{16}$/);
+  assert.equal(await previewKey({}), null);
+  assert.notEqual(k, await previewKey({ RACE_ADMIN_TOKEN: PTOK + 'x' }));
+  assert.notEqual(k, PTOK.slice(0, 16)); assert.ok(!(await sha24(PTOK)).startsWith(k));
+  assert.equal(await previewOk(wreq('GET', '/x', { hdr: k }), { RACE_ADMIN_TOKEN: PTOK }), true);
+  for (const bad of ['', 'x'.repeat(16), k.slice(0, 15)]) assert.equal(await previewOk(wreq('GET', '/x', { hdr: bad }), { RACE_ADMIN_TOKEN: PTOK }), false);
+  assert.equal(await previewOk(wreq('GET', '/x'), { RACE_ADMIN_TOKEN: PTOK }), false);
+  assert.equal(await previewOk(wreq('GET', '/x', { hdr: k }), {}), false);
+});
+
+test('without a valid key the closed track answers exactly as today; with it every route works', async () => {
+  const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+  const lap = lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV });
+  const calls = [
+    ['GET', '/race/top?track=enzo-v1', undefined, 404, 'unknown_track'],
+    ['GET', '/race/ghost?track=enzo-v1', undefined, 404, 'unknown_track'],
+    ['POST', '/race/time', lap, 400, 'unknown_track'],
+    ['POST', '/comp/enter', good(), 404, 'closed_track'],
+    ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, undefined, 404, 'closed_track'],
+  ];
+  for (const [label, hdr, env] of [['none', undefined, penv()], ['wrong', 'f'.repeat(16), penv()], ['empty', '', penv()], ['no token', k, { KV: memKV() }]]) {
+    for (const [m, p, body, status, code] of calls) {
+      const r = await wf(env, m, p, { body, hdr });
+      assert.equal(r.status, status, `${label} ${p}`); assert.equal(await err(r), code, `${label} ${p}`);
+    }
+    assert.equal(await env.KV.get(boardKey('enzo-v1')), null, label);
+  }
+  const e = penv();
+  assert.equal((await wf(e, 'GET', '/race/top?track=enzo-v1', { hdr: k })).status, 200);
+  assert.equal((await wf(e, 'GET', '/race/ghost?track=enzo-v1', { hdr: k })).status, 200);
+  assert.equal((await wf(e, 'POST', '/race/time', { body: lap, hdr: k })).status, 200);
+  assert.equal((await wf(e, 'GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, { hdr: k })).status, 200);
+  assert.equal((await wf(e, 'POST', '/comp/enter', { body: good(), hdr: k })).status, 200);
+});
+
+test('a rank 1 preview post makes no call to the world binding, and neither does a preview Lagoon post; a Lagoon post without the header still announces', async () => {
+  const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+  const mk = () => { const calls = []; return { calls, env: penv({ WORLD: { fetch: async u => { calls.push(String(u)); return new Response('{}'); } } }) }; };
+  const LT = RACE_TRACKS['lagoon-v2'];
+  let m = mk();
+  assert.equal((await wf(m.env, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: k })).status, 200);
+  assert.equal((await wf(m.env, 'POST', '/race/time', { body: lapOf(LT, 'lagoon-v2', 'Ana', 60000), hdr: k })).status, 200);
+  assert.deepEqual(m.calls, []);
+  m = mk();
+  assert.equal((await wf(m.env, 'POST', '/race/time', { body: lapOf(LT, 'lagoon-v2', 'Ana', 60000) })).status, 200);
+  assert.ok(m.calls.some(u => u.endsWith('/announce')));
+});
+
+test('GET /comp/preview-key needs the admin header and is the only place the key appears; no log line carries it', async () => {
+  const e = penv(), k = await previewKey(e);
+  const logs = [], orig = [console.log, console.warn]; console.log = console.warn = (...a) => logs.push(a.join(' '));
+  try {
+    const no = await wf(e, 'GET', '/comp/preview-key');
+    assert.equal(no.status, 403); assert.ok(!(await no.text()).includes(k));
+    assert.equal((await wf(e, 'GET', '/comp/preview-key', { hdr: k })).status, 403, 'the preview key is not admin');
+    const r = await wf(e, 'GET', '/comp/preview-key', { admin: true });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { key: k, link: `https://strikedrive.xyz/?track=enzo&enzo=1&preview=${k}` });
+    await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: k });
+    await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: 'bad' });
+  } finally { [console.log, console.warn] = orig; }
+  assert.ok(!logs.some(l => l.includes(k)));
+});
+
+test('the preflight for an allowed origin lists the preview header on /race/ and /comp/', async () => {
+  for (const path of ['/race/time', '/comp/enter']) {
+    const r = await handler.fetch(new Request('https://w' + path, { method: 'OPTIONS', headers: { origin: O } }), penv(), { waitUntil() {} });
+    assert.equal(r.status, 204); assert.ok(r.headers.get('access-control-allow-headers').split(',').map(s => s.trim()).includes(PREVIEW_HEADER), path);
+  }
+});

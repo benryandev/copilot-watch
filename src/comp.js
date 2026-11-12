@@ -1,5 +1,6 @@
 // The Circuito Enzo lap-time competition: its fixed values, and the pure parsing of an entry.
-import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, readFrozen, dropFrozen, isAdmin } from './race.js';
+import { cleanName, parseDevice, hashHex, RACE_ORIGINS, cors, json, readJson, readBoard, readFrozen, dropFrozen, isAdmin, PREVIEW_HEADER } from './race.js';
+import { safeEqual } from './telegram.js';
 import { raceTrack } from './race-tracks.js';
 import { BOARD_BUSY } from './boards.js';
 
@@ -14,6 +15,19 @@ export const COMP = Object.freeze({
   savesPerDay: 10, // stored saves per network per day
   lookupsPerDay: 20, // handle lookups per network per day
 });
+
+export { PREVIEW_HEADER };
+
+/** The organiser's preview key: 16 hex derived from the admin token (not the token, and not a prefix of its plain hash), or null with no token. */
+export async function previewKey(env) {
+  return env?.RACE_ADMIN_TOKEN ? (await hashHex('comp:preview:' + env.RACE_ADMIN_TOKEN)).slice(0, 16) : null;
+}
+
+/** Whether the request carries the preview key, compared in constant time. Call it only when the header is present. */
+export async function previewOk(req, env) {
+  const k = await previewKey(env);
+  return !!k && safeEqual(req.headers.get(PREVIEW_HEADER), k);
+}
 
 /** The competition whose track this is, or null. */
 export const compFor = trackId => (trackId === COMP.track ? COMP : null);
@@ -158,8 +172,12 @@ async function joinRows(env, c, rows, { need, from = 0, reads = PAGE }) {
 async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const c = COMP, kv = env.KV;
   if (!isAdmin(req, env)) return json({ error: 'admin' }, 403, origin);
-  if (url.searchParams.get('comp') !== c.id) return json({ error: 'unknown_comp' }, 404, origin);
   const path = url.pathname;
+  if (req.method === 'GET' && path === '/comp/preview-key') { // the only place the key is ever returned
+    const key = await previewKey(env);
+    return json({ key, link: 'https://strikedrive.xyz/?track=enzo&enzo=1&preview=' + key }, 200, origin);
+  }
+  if (url.searchParams.get('comp') !== c.id) return json({ error: 'unknown_comp' }, 404, origin);
 
   if (req.method === 'GET' && path === '/comp/standings') {
     // Standings walk the board in order, joining entries, until COMP.top are eligible or 35 entry reads are spent.
@@ -212,12 +230,12 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   return json({ error: 'not_found' }, 404, origin);
 }
 
-const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries']);
+const ADMIN_PATHS = new Set(['/comp/standings', '/comp/entries', '/comp/preview-key']);
 
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
 
 /** Routes under /comp/. `lookup` and `fetchFn` are for tests; they are never read from the request. */
-export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetch, lookup = raceTrack, handleMs = 5000 } = {}) {
+export async function handleCompApi(req, env, { now = Date.now(), fetchFn = fetch, lookup = raceTrack, handleMs = 5000, preview = false } = {}) {
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV, c = COMP;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });

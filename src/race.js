@@ -205,8 +205,9 @@ export async function removeTime(kv, track, { id, name } = {}) {
 
 // ---- HTTP ----
 
+export const PREVIEW_HEADER = 'x-race-preview'; // the organiser's preview key (comp.js previewKey)
 export const cors = origin => (RACE_ORIGINS.includes(origin)
-  ? { 'access-control-allow-origin': origin, vary: 'Origin', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '600' }
+  ? { 'access-control-allow-origin': origin, vary: 'Origin', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type, ' + PREVIEW_HEADER, 'access-control-max-age': '600' }
   : { vary: 'Origin' });
 export const json = (v, status, origin, extra = {}) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(origin), ...extra } });
 
@@ -302,7 +303,7 @@ export async function handleRaceApi(req, env, opts = {}) {
   }
 }
 
-async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = raceTrack } = {}) {
+async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = raceTrack, preview = false } = {}) {
   const origin = req.headers.get('origin') || '';
   const url = new URL(req.url), kv = env.KV;
   if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
@@ -356,7 +357,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       return json({ error }, 409, origin);
     }
     console.log('race post', JSON.stringify({ name: p.entry.name, ms: p.entry.ms, rank, best }));
-    if (rank === 1 && best) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
+    if (rank === 1 && best && !preview) announceRecord(env, { track: p.entry.track, trackName: lookup(p.entry.track)?.name, name: p.entry.name, ms: p.entry.ms }, waitUntil);
     await countEvent(kv, p.entry.track, 'post', ip, now);
     return json({ ok: true, rank, best, top: pub(rows) }, 200, origin);
   }
