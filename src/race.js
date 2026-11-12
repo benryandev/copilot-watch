@@ -12,7 +12,7 @@
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
 import { raceTrack, RACE_MAX_MS } from './race-tracks.js';
-import { compFor, dkOf } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
+import { compFor, dkOf, netOf } from './comp.js'; // comp.js imports back from here; both only use the other inside functions, so the cycle is harmless
 import { safeEqual } from './telegram.js';
 import { newId } from './paper.js';
 import { boardsOn, remoteBoards, BOARD_BUSY } from './boards.js';
@@ -345,7 +345,10 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
     const r = await readJson(req);
     if (r.error) return json({ error: r.error }, r.status, origin);
     // Every post that parses counts toward the address's budget, valid or not, so guessing the checks is slow.
-    const ip = req.headers.get('cf-connecting-ip') || '?';
+    const ip0 = req.headers.get('cf-connecting-ip') || '?';
+    // On the competition's track an address is its network (IPv4 whole, IPv6 by its /64, comp.js netOf), for the budget, the
+    // row cap and the player key alike, so one IPv6 host cannot post from every address of its /64 (final review I1)
+    const ip = ip0 !== '?' && compFor(r.body?.track) ? netOf(ip0) : ip0;
     const k = await ipKey(ip), windowMs = RACE_RATE_SEC * 1000;
     const raw = await kv.get(k, 'json');
     const w = raw && typeof raw === 'object' ? raw : raw ? { t: Number(raw), n: 1 } : null; // before the budget the key held a bare timestamp

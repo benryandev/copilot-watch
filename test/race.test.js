@@ -813,6 +813,21 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal((await post(e, good({ name: 'Copier', trace: tr, device: DEV_B }), { now: NOW + 1 })).status, 200);
   });
 
+  test('enzo: the row cap and the post budget count an IPv6 /64 as one address; lagoon keeps the full address (I1)', async () => {
+    const e = env(), net = '2001:db8:1:2:';
+    for (let i = 0; i < RACE_ADDR_ROWS; i++) assert.equal((await epost(e, { ...enzoLap(48000 + i * 10, i * 2), name: 'V' + i, device: dev(100 + i) }, { ip: net + ':' + (i + 1), now: NOW + i * 20000 })).status, 200, 'row ' + i);
+    const r = await epost(e, { ...enzoLap(47000, 20), name: 'Sixth', device: dev(200) }, { ip: net + 'ffff::9', now: NOW + 200000 });
+    assert.equal(await err(r), 'address_full');
+    // the budget: five posts in the window from five addresses of one /64, the sixth waits
+    const e2 = env();
+    for (let i = 0; i < RACE_RATE_BURST; i++) await epost(e2, { ...enzoLap(48000 + i * 10, i * 2), name: 'W' + i, device: dev(300 + i) }, { ip: '2001:db8:9:9::' + (i + 1), now: NOW });
+    assert.equal((await epost(e2, { ...enzoLap(47000, 30), name: 'W9', device: dev(399) }, { ip: '2001:db8:9:9::77', now: NOW + 1 })).status, 429);
+    // lagoon: the same six from one /64 are six addresses
+    const L = RACE_TRACKS['lagoon-v2'], e3 = env();
+    const lg = (ms, name) => { const v = L.length / (ms / 1000), tr = []; for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]); if (tr.at(-1)[0] !== ms) tr.push([ms, L.length, 0, 0]); return { track: 'lagoon-v2', name, ms, splits: L.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr }; };
+    for (let i = 0; i < RACE_ADDR_ROWS + 1; i++) assert.equal((await post(e3, { ...lg(60000 + i * 10, 'L' + i), device: dev(500 + i) }, { ip: net + ':' + (i + 1), now: NOW })).status, 200, 'lagoon row ' + i);
+  });
+
   test('addTime: lock refuses a different dk, accepts the same, and a row without dk is not protected', async () => {
     const kv = memKV(), ent = (o = {}) => ({ track: 'enzo-v1', name: 'N', key: 'n', ms: 50000, splits: [1], trace: null, ...o });
     await addTime(kv, ent({ dk: 'k1', lock: true }), 1);
