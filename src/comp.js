@@ -156,20 +156,23 @@ const entryPrefix = c => 'comp:' + c.id + ':entry:';
 const PAGE = 35; // entry reads, entry deletes or entries listed in one request
 
 /** Walk `rows` from index `from`, joining each to its entry, until `need` have one or `reads` entry reads are spent. A row with no dk costs no read.
- *  Returns the joined rows, `skipped` (rows walked in this call that had no entry), and when it stopped on the read limit with rows left, `next`: the index of the first row not walked. */
+ *  Returns the joined rows, `others` (the rows walked in this call that had no entry, so the organiser can see a lap a copy may
+ *  have come from: name, time, when, splits and trace, never a private field), `skipped` (their count), and when it stopped on
+ *  the read limit with rows left, `next`: the index of the first row not walked. */
 async function joinRows(env, c, rows, { need, from = 0, reads = PAGE }) {
-  const out = [];
-  let skipped = 0, spent = 0;
+  const out = [], others = [];
+  const other = r => others.push({ name: r.name, ms: r.ms, postedAt: r.at, splits: r.splits ?? null, trace: r.trace ?? null });
+  let spent = 0;
   for (let i = from; i < rows.length; i++) {
     if (out.length >= need) break;
     const r = rows[i];
-    if (!r.dk) { skipped++; continue; }
-    if (spent >= reads) return { out, skipped, next: i };
+    if (!r.dk) { other(r); continue; }
+    if (spent >= reads) return { out, others, skipped: others.length, next: i };
     spent++;
     const entry = await env.KV.get(entryKey(c, r.dk), 'json');
-    if (entry) out.push({ row: r, entry }); else skipped++;
+    if (entry) out.push({ row: r, entry }); else other(r);
   }
-  return { out, skipped, next: null };
+  return { out, others, skipped: others.length, next: null };
 }
 
 async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
@@ -210,7 +213,7 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
       }
       outRows.push({ rank: found + i + 1, name: r.name, ms: r.ms, postedAt: r.at, eligible: !!entry, entry: entry ?? null, handleNow, handleMoved, ...(handleError ? { handleError } : {}), splits: r.splits ?? null, trace: r.trace ?? null });
     }
-    return json({ comp: c.id, track: c.track, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows }, 200, origin);
+    return json({ comp: c.id, track: c.track, at, closesAt: c.closesAt, eligibleBefore: found, skipped, ...(snap ? { source: sourceName } : {}), ...(truncated ? { truncated, next: j.next, nextFound: found + rows.length } : {}), rows: outRows, others: j.others }, 200, origin);
   }
 
   if (path === '/comp/entries' && req.method === 'GET') {

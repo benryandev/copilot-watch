@@ -325,6 +325,18 @@ test('standings join board rows to entries, count faster rows without one, never
   for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', await dkOf(dev(3))]) assert.ok(!text.includes(k), k);
 });
 
+test('standings also return the rows walked without an entry as others, with the lap and no private field (C1)', async () => {
+  const e = aenv();
+  await putBoard(e, [await row(1, 30000, null), await row(2, 31000, dev(2)), await row(3, 32000, dev(3))]);
+  await seedEntry(e, dev(3), { name: 'Three' });
+  const text = await (await adm(e, 'GET', `/comp/standings?comp=${COMP.id}`)).text(), body = JSON.parse(text);
+  assert.deepEqual(body.others.map(o => Object.keys(o).sort()), [['ms', 'name', 'postedAt', 'splits', 'trace'], ['ms', 'name', 'postedAt', 'splits', 'trace']]);
+  assert.deepEqual(body.others.map(o => [o.name, o.ms, o.postedAt]), [['P1', 30000, 1001], ['P2', 31000, 1002]]);
+  assert.deepEqual(body.others[0].trace, [[0, 0]]);
+  for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', '"id"', await dkOf(dev(2))]) assert.ok(!text.includes(k), k);
+  assert.equal(body.skipped, body.others.length);
+});
+
 test('standings stop at the top five eligible', async () => {
   const e = aenv();
   await putBoard(e, await Promise.all([1, 2, 3, 4, 5, 6, 7].map(n => row(n, 30000 + n, dev(n)))));
@@ -449,6 +461,7 @@ for (const [label, mk] of [['KV path', aenv], ['Durable Object path', doEnv]]) {
     const snap = await standings(e, '&snapshot=1');
     assert.equal(snap.source, 'frozen');
     assert.deepEqual(snap.rows.map(r => [r.rank, r.name, r.ms]), [[1, 'Ex', 47200], [2, 'Why', 47500]]);
+    assert.deepEqual(snap.others, [], 'others come from the frozen rows too');
     const text = JSON.stringify(snap);
     for (const k of ['"dk"', '"ipk"', '"ak"', '"key"', await dkOf(EX)]) assert.ok(!text.includes(k), k);
     assert.deepEqual((await standings(e)).rows.map(r => [r.name, r.ms]), [['Ex', 46000], ['Why', 46500]]); // the live board moved on
