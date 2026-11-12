@@ -16,6 +16,7 @@ import { compFor, dkOf } from './comp.js'; // comp.js imports back from here; bo
 import { safeEqual } from './telegram.js';
 import { newId } from './paper.js';
 import { boardsOn, remoteBoards, BOARD_BUSY } from './boards.js';
+import { isCopy } from './path-match.js';
 
 export const RACE_ORIGINS = ['https://strikedrive.xyz', 'https://strike.benryan.com.au', 'http://localhost:8766'];
 export const RACE_KEEP = 100, RACE_SHOW = 10, RACE_RATE_SEC = 10, RACE_MAX_BODY = 24576, RACE_NAME_MAX = 20; // body: 24 KB holds a 600-sample trace (was 16 KB with 400)
@@ -171,7 +172,7 @@ export const getBoard = async (kv, track) => (await kv.get(boardKey(track), 'jso
  *  connection: a post that would add a row past that is refused with error 'address_full', while a post that replaces a
  *  row the address already holds, always goes through; on the competition's track (entry.lock) so does a post that replaces any row of its own name or device, wherever that row was posted from. Rows from before tokens carry the address hash as ipk and no ak.
  *  Returns {rank (1-based or null), best, rows, error?}. */
-export async function addTime(kv, entry, now = Date.now()) {
+export async function addTime(kv, entry, now = Date.now(), { isCopy: copyOf = isCopy } = {}) {
   const rows = await getBoard(kv, entry.track);
   // The competition's track: the first add at or after the close keeps a copy of the rows posted before it, whether or not this lap changes the board
   if (entry.closeAt && now >= entry.closeAt && (await kv.get(frozenKey(entry.track))) === null) {
@@ -186,12 +187,26 @@ export async function addTime(kv, entry, now = Date.now()) {
     const mine = rows.filter(r => (r.ak || r.ipk) === entry.ak);
     if (mine.length >= RACE_ADDR_ROWS && !(entry.lock ? rows : mine).some(same)) return { rank: null, best: false, rows, error: 'address_full' };
   }
+  // On the competition's track a lap whose path matches a row another device posted is a copy (the ghost re-posted, re-timed,
+  // re-sampled or nudged): refused, nothing stored (path-match.js; final review C1, 12 Nov 2026)
+  if (entry.lock && entry.trace && copyRows(rows, entry).some(r => copyOf(entry.trace, r.trace))) return { rank: null, best: false, rows, error: 'copied_path' };
   const row = { id: newId(), name: entry.name, key: entry.key, ipk: entry.ipk || null, ak: entry.ak || null, ms: entry.ms, splits: entry.splits, trace: entry.trace || null, at: now, ...(entry.dk ? { dk: entry.dk } : {}) };
   const next = [...rows.filter(r => !same(r)), row].sort(order).slice(0, RACE_KEEP);
   const i = next.indexOf(row);
   if (i < 0) return { rank: held ? rows.indexOf(held) + 1 : null, best: false, rows }; // missed the top 100: nothing changes
   await kv.put(boardKey(entry.track), JSON.stringify(next));
   return { rank: i + 1, best: true, rows: next };
+}
+
+export const COPY_TOP = 10, COPY_NEAR = 0.02, COPY_MAX = 20;
+/** The rows a new lap on the competition's track is compared with: the COPY_TOP fastest, then the rest within COPY_NEAR of its
+ *  time, closest first, never more than COPY_MAX, never a row from the same device (a dk in common) or without a trace.
+ *  At most COPY_MAX pairs of at most RACE_TRACE_MAX samples: 20 x 2 x 600 x 65 = 1,560,000 segment distances in the worst case. */
+export function copyRows(rows, entry) {
+  const others = rows.filter(r => Array.isArray(r.trace) && !(entry.dk && r.dk === entry.dk));
+  const top = others.slice(0, COPY_TOP);
+  const near = others.slice(COPY_TOP).filter(r => Math.abs(r.ms - entry.ms) <= entry.ms * COPY_NEAR).sort((a, b) => Math.abs(a.ms - entry.ms) - Math.abs(b.ms - entry.ms));
+  return [...top, ...near].slice(0, COPY_MAX);
 }
 
 /** Remove entries by id or by name (case-insensitive). Returns the number removed. */
@@ -352,7 +367,7 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
     }
     if (compFor(p.entry.track)) { p.entry.lock = true; p.entry.closeAt = compFor(p.entry.track).closesAt; p.entry.frozenExp = compFor(p.entry.track).expiresAt / 1000; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
     const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
-    if (error) { // address_full (the address holds its five rows and this would be a sixth) or name_taken
+    if (error) { // address_full (the address holds its five rows and this would be a sixth), name_taken or copied_path
       console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));
       return json({ error }, 409, origin);
     }

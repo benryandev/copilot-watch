@@ -630,10 +630,10 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
   const all = openTracks(registry, []); // enzo-v1 is closed in the default registry; tests open it through the lookup
   const lookup = id => all[id] ?? null, E = all['enzo-v1'];
   const DEV_A = 'a'.repeat(32), DEV_B = 'b'.repeat(32);
-  const enzoLap = (ms = 47200) => {
+  const enzoLap = (ms = 47200, lat = 0) => { // lat: metres to the side, so two devices' laps are not the same path (C1)
     const v = E.length / (ms / 1000), tr = [];
-    for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]);
-    if (tr.at(-1)[0] !== ms) tr.push([ms, E.length, 0, 0]);
+    for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, lat, 0]);
+    if (tr.at(-1)[0] !== ms) tr.push([ms, E.length, lat, 0]);
     return { track: 'enzo-v1', name: 'Enzo Fan', ms, splits: E.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr };
   };
   const epost = (e, body, o = {}) => handleRaceApi(req('POST', '/race/time', { ip: freshIp(), body, ...o }), e, { now: o.now ?? NOW, lookup });
@@ -687,7 +687,7 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.equal((await epost(e, enzoLap(48000))).status, 200);
     assert.ok(!('dk' in (await board(e))[0]) || (await board(e))[0].dk === undefined);
     assert.ok(!(await e.KV.get('race:top:enzo-v1')).includes('"dk"'));
-    assert.equal((await epost(e, { ...enzoLap(47000), device: DEV_A }, { now: NOW + 1 })).status, 200);
+    assert.equal((await epost(e, { ...enzoLap(47000, 3), device: DEV_A }, { now: NOW + 1 })).status, 200);
     assert.equal((await board(e))[0].dk, await dkOf(DEV_A));
   });
 
@@ -739,6 +739,78 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     assert.ok(!raw.includes('"dk"'));
     const rows = JSON.parse(raw);
     assert.equal(rows.length, 1); assert.equal(rows[0].ms, 59000);
+  });
+
+  // C1: a lap on a closed loop round the track's length, `lat` m outside it, so two drivers' laps can differ in path
+  const loopLap = (ms, o = {}, lat = 0, phase = 0) => {
+    const R = E.length / (2 * Math.PI), tr = [];
+    for (let t = 0; t <= ms; t += 200) { const th = (2 * Math.PI * Math.min(t + phase, ms)) / ms; tr.push([t, Math.round((R + lat) * Math.sin(th) * 10) / 10, Math.round((R - (R + lat) * Math.cos(th)) * 10) / 10, 0]); }
+    if (tr.at(-1)[0] !== ms) tr.push([ms, 0, 0, 0]);
+    const v = E.length / (ms / 1000);
+    return { track: 'enzo-v1', name: 'Leader', ms, splits: E.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr, ...o };
+  };
+
+  test('enzo: the ghost re-posted from another device under another name is refused copied_path and nothing is stored', async () => {
+    const e = env();
+    assert.equal((await epost(e, loopLap(47200, { device: DEV_A }))).status, 200);
+    const g = (await (await handleRaceApi(req('GET', '/race/ghost?track=enzo-v1'), e, { lookup })).json()).ghost;
+    const before = await board(e);
+    const r = await epost(e, { track: 'enzo-v1', name: 'Copier', ms: g.ms, splits: g.splits, trace: g.trace, device: DEV_B }, { now: NOW + 1 });
+    assert.equal(r.status, 409); assert.equal(await err(r), 'copied_path');
+    assert.deepEqual(await board(e), before);
+    // re-timed faster, positions kept: refused too
+    const fast = { track: 'enzo-v1', name: 'Copier', ms: 47000, splits: g.splits.map(x => Math.round(x * 47000 / 47200)), trace: g.trace.map(([t, x, z, h]) => [Math.min(47000, Math.round(t * 47000 / 47200)), x, z, h]), device: DEV_B };
+    assert.equal(await err(await epost(e, fast, { now: NOW + 2 })), 'copied_path');
+    // an honest lap two metres wide of it from that device is accepted
+    assert.equal((await epost(e, loopLap(47000, { name: 'Copier', device: DEV_B }, 2), { now: NOW + 3 })).status, 200);
+  });
+
+  test('enzo: a device re-posting its own path faster is never refused for matching its own row', async () => {
+    const e = env();
+    assert.equal((await epost(e, loopLap(47200, { device: DEV_A }))).status, 200);
+    const r = await epost(e, loopLap(47000, { device: DEV_A }), { now: NOW + 1 });
+    assert.equal(r.status, 200); assert.equal((await board(e))[0].ms, 47000);
+  });
+
+  test('enzo: the copy check runs on the Durable Object path too (the writer runs addTime)', async () => {
+    const { Boards } = await import('../src/boards-do.js');
+    const store = new Map(), ctx = { storage: { get: async k => store.get(k), put: async (k, v) => { store.set(k, v); }, delete: async k => store.delete(k), list: async () => new Map() }, blockConcurrencyWhile: f => f() };
+    const b = new Boards(ctx, { KV: memKV() });
+    const call = args => b.fetch(new Request('https://boards/op', { method: 'POST', body: JSON.stringify({ op: 'raceAdd', key: 'race:top:enzo-v1', args }) }));
+    const L = loopLap(47200);
+    const ent = (dk, name) => ({ track: 'enzo-v1', name, key: name.toLowerCase(), ms: L.ms, splits: L.splits, trace: L.trace, ipk: 'ip' + dk, ak: 'a' + dk, dk, lock: true });
+    assert.equal((await (await call({ entry: ent('k1', 'Leader'), now: 1 })).json()).best, true);
+    assert.equal((await (await call({ entry: { ...ent('k2', 'Copier'), ms: 47100 }, now: 2 })).json()).error, 'copied_path');
+  });
+
+  test('addTime compares a new lap with the ten fastest rows and any within 2% of its time, never more than 20, never its own device', async () => {
+    const kv = memKV(), seen = [];
+    const spy = (a, b) => { seen.push(b); return false; };
+    const L = loopLap(47200);
+    for (let i = 0; i < 40; i++) await addTime(kv, { track: 'enzo-v1', name: 'R' + i, key: 'r' + i, ms: 40000 + i * 100, splits: L.splits, trace: [[i, 0, 0, 0], [i + 1, 1, 0, 0]], ipk: 'i' + i, ak: 'a' + i, dk: 'd' + i, lock: true }, 1, { isCopy: () => false });
+    const rows = await getBoard(kv, "enzo-v1"), at = t => rows.find(x => x.trace[0][0] === t[0][0]);
+    // 43,000 ms: rows within 2% are 42,140 to 43,860 ms (R22 to R38), seventeen, less the device's own R35; with the top ten 26, cut to 20
+    await addTime(kv, { track: 'enzo-v1', name: 'New', key: 'new', ms: 43000, splits: L.splits, trace: L.trace, ipk: 'x', ak: 'x', dk: 'd35', lock: true }, 2, { isCopy: spy });
+    const names = seen.map(t => at(t).name);
+    assert.equal(names.length, 20);
+    assert.deepEqual(names.slice(0, 10), ['R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9']);
+    assert.ok(!names.includes('R35'), 'never the device\'s own row');
+    assert.ok(names.slice(10).every(n => Math.abs(rows.find(x => x.name === n).ms - 43000) <= 860), names.join());
+  });
+
+  test('raceway and lagoon: no comparison runs, and an exact copy of the leader from another device is accepted as today', async () => {
+    const kv = memKV(); let calls = 0;
+    const spy = () => { calls++; return true; };
+    for (const track of ['realfi-v1', 'lagoon-v2']) {
+      const tr = [[0, 0, 0, 0], [100, 2, 0, 0], [200, 4, 0, 0]];
+      await addTime(kv, { track, name: 'A', key: 'a', ms: 30000, splits: [1], trace: tr, ipk: 'ia', ak: 'aa', dk: undefined }, 1, { isCopy: spy });
+      assert.equal((await addTime(kv, { track, name: 'B', key: 'b', ms: 29000, splits: [1], trace: tr, ipk: 'ib', ak: 'ab' }, 2, { isCopy: spy })).best, true);
+    }
+    assert.equal(calls, 0);
+    const e = env();
+    const tr = traceFor(lap(20));
+    assert.equal((await post(e, good({ trace: tr, device: DEV_A }))).status, 200);
+    assert.equal((await post(e, good({ name: 'Copier', trace: tr, device: DEV_B }), { now: NOW + 1 })).status, 200);
   });
 
   test('addTime: lock refuses a different dk, accepts the same, and a row without dk is not protected', async () => {

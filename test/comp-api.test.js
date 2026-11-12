@@ -355,9 +355,9 @@ import worldWorker from '../src/world-worker.js';
 import { RACE_TRACKS } from '../src/race-tracks.js';
 
 const lapOf = (T, track, name, ms, over = {}) => {
-  const v = T.length / (ms / 1000), tr = [];
-  for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, 0, 0]);
-  if (tr.at(-1)[0] !== ms) tr.push([ms, T.length, 0, 0]);
+  const v = T.length / (ms / 1000), tr = [], lat = ([...name].reduce((a, c) => a + c.charCodeAt(0), 0) % 13) * 1.5; // each name its own line, so two drivers' laps are not one path (C1)
+  for (let t = 0; t <= ms; t += 200) tr.push([t, (v * t) / 1000, lat, 0]);
+  if (tr.at(-1)[0] !== ms) tr.push([ms, T.length, lat, 0]);
   return { track, name, ms, splits: T.checkpoints.map(d => Math.round((d * 1000) / v)), trace: tr, ...over };
 };
 const E1 = all['enzo-v1'];
