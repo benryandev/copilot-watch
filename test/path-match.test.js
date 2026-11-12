@@ -51,13 +51,14 @@ test("the lap review's copy, copilot-check tools/lapsim/path-match.mjs, is this 
   assert.equal(readFileSync(resolve(site, 'tools/lapsim/path-match.mjs'), 'utf8'), readFileSync(resolve(root, 'src/path-match.js'), 'utf8'));
 });
 
-test('the tight signals: a lap copying 92% exactly is tight; a lap 1.5 m wide is not; the pre-filter drops a far lap (round 2)', async () => {
-  const { tightOf, nearAtAll, copyVerdict, COPY_TIGHT, COPY_RUN, NEAR_TIGHT, NEAR_RUN, TIGHT_D, RUN_D } = await import('../src/path-match.js');
+test('the tight signals: a lap copying 92% exactly is tight; a lap 1.5 m wide is not; a far lap is no copy (round 2)', async () => {
+  const { tightOf, copyVerdict, COPY_TIGHT, COPY_RUN, NEAR_TIGHT, NEAR_RUN, TIGHT_D, RUN_D } = await import('../src/path-match.js');
   assert.deepEqual([TIGHT_D, RUN_D, COPY_TIGHT, COPY_RUN, NEAR_TIGHT, NEAR_RUN], [0.05, 0.1, 0.5, 200, 0.45, 150]);
   const a = loop(), part = loop().map((p, i, all) => (i > all.length * 0.4 && i < all.length * 0.48 ? [p[0], r1(p[1] * 1.01), r1(p[2] * 1.01), 0] : p));
   const t = tightOf(part, a);
   assert.ok(t.tight >= 0.9 && t.run > 400, JSON.stringify(t));
   assert.equal(copyVerdict(part, a).why, 'tight');
   assert.equal(tightOf(loop({ lat: 1.5 }), a).tight, 0);
-  assert.equal(nearAtAll(loop({ lat: 3 }), a), false); assert.equal(copyVerdict(loop({ lat: 3 }), a), null);
+  assert.equal(copyVerdict(loop({ lat: 3 }), a), null);
+  assert.equal(copyVerdict(part, a).value, t.tight);
 });

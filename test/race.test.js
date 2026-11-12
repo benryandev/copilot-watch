@@ -819,6 +819,32 @@ test('ghost trace: up to 600 samples (a 60 s lap at ten a second), 601 refused',
     const r = await addTime(kv, row(99, ms, src.trace.map(([t, x, z, h]) => [Math.min(ms, Math.round(t * 0.9925)), x, z, h])), 2);
     assert.equal(r.error, 'copied_path');
   });
+  for (const k of [16, 32, 64]) test(`an exact copy with ${k} evenly spaced samples moved 1.2 m sideways is refused (round 3 R1)`, async () => {
+    const kv = memKV(), A = onLoop(47200, (u) => 2 * Math.sin(7 * u));
+    await addTime(kv, row(1, 47200, A), 1);
+    const step = A.length / k, moved = new Set(Array.from({ length: k }, (_, i) => Math.floor((i + 0.5) * step)));
+    const C = A.map(([t, x, z, h], i) => { if (!moved.has(i)) return [t, x, z, h]; const th = Math.atan2(x, R - z); return [t, Math.round((x + 1.2 * Math.sin(th)) * 10) / 10, Math.round((z - 1.2 * Math.cos(th)) * 10) / 10, h]; });
+    const r = await addTime(kv, row(2, 47200, C), 2);
+    assert.equal(r.error, 'copied_path');
+  });
+
+  test('a copied_path refusal logs which signal fired, its value and the matched row\'s rank, and no private field (round 3)', async () => {
+    const e = env();
+    await epost(e, loopLap(47200, { device: DEV_A }));
+    await epost(e, loopLap(48000, { name: 'Second', device: dev(7) }, 4), { now: NOW + 1 });
+    const g = (await board(e)).find(x => x.name === 'Second');
+    const logs = [], orig = console.log; console.log = (...a) => logs.push(a.join(' '));
+    try {
+      const r = await epost(e, { track: 'enzo-v1', name: 'Copier', ms: g.ms, splits: g.splits, trace: g.trace, device: DEV_B }, { now: NOW + 2 });
+      assert.equal(await err(r), 'copied_path');
+    } finally { console.log = orig; }
+    const line = logs.find(l => l.startsWith('race reject'));
+    const j = JSON.parse(line.slice('race reject '.length));
+    assert.equal(j.error, 'copied_path'); assert.equal(j.signal, 'tight'); assert.equal(j.value, 1); assert.equal(j.rank, 2);
+    for (const k of ['dk', 'ipk', 'ak', 'key', 'device', 'trace']) assert.ok(!(k in j), k);
+    assert.ok(!line.includes(DEV_B) && !line.includes(await dkOf(DEV_A)));
+  });
+
   test('honest laps a metre and a half apart, or wobbling half a metre about one line, are untouched (N1)', async () => {
     const kv = memKV();
     await addTime(kv, row(1, 47200, onLoop(47200)), 1);

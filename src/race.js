@@ -190,7 +190,10 @@ export async function addTime(kv, entry, now = Date.now(), { copyOf = copyVerdic
   // On the competition's track a lap whose path matches a row another device posted is a copy (the ghost re-posted, re-timed,
   // re-sampled, nudged, partly copied or spliced): refused, nothing stored. Every row is compared, a cheap pre-filter first
   // (path-match.js copyVerdict; final review C1, round 2 N1 and N2)
-  if (entry.lock && entry.trace && copyRows(rows, entry).some(r => copyOf(entry.trace, r.trace))) return { rank: null, best: false, rows, error: 'copied_path' };
+  if (entry.lock && entry.trace) for (const r of copyRows(rows, entry)) {
+    const v = copyOf(entry.trace, r.trace);
+    if (v) return { rank: null, best: false, rows, error: 'copied_path', copy: { signal: v.why, value: v.value ?? null, rank: rows.indexOf(r) + 1 } }; // for the log line only
+  }
   const row = { id: newId(), name: entry.name, key: entry.key, ipk: entry.ipk || null, ak: entry.ak || null, ms: entry.ms, splits: entry.splits, trace: entry.trace || null, at: now, ...(entry.dk ? { dk: entry.dk } : {}) };
   const next = [...rows.filter(r => !same(r)), row].sort(order).slice(0, RACE_KEEP);
   const i = next.indexOf(row);
@@ -200,8 +203,8 @@ export async function addTime(kv, entry, now = Date.now(), { copyOf = copyVerdic
 }
 
 /** The rows a new lap on the competition's track is compared with: every row with a trace, never one from the same device (a dk
- *  in common). At most RACE_KEEP rows; copyVerdict's worst case against 100 rows of 600 samples is about 8 million segment
- *  distances, 46 ms measured (final-fix-report.md, Round 2), and a pre-filter drops most rows after 32 lookups. */
+ *  in common), each with the full comparison (no pre-filter; round 3). At most RACE_KEEP rows; copyVerdict's worst case against
+ *  100 rows of 600 samples is about 7.8 million segment distances (final-fix-report.md, Round 3, for the time measured). */
 export function copyRows(rows, entry) {
   return rows.filter(r => Array.isArray(r.trace) && !(entry.dk && r.dk === entry.dk));
 }
@@ -367,9 +370,9 @@ async function raceApi(req, env, { now = Date.now(), waitUntil = null, lookup = 
       p.entry.ipk = p.entry.device ? await hashHex(`race:board:${ip}:${p.entry.device}`) : p.entry.ak; // the player: address and device
     }
     if (compFor(p.entry.track)) { p.entry.lock = true; p.entry.closeAt = compFor(p.entry.track).closesAt; p.entry.frozenExp = compFor(p.entry.track).expiresAt / 1000; if (p.entry.device) p.entry.dk = await dkOf(p.entry.device); } // the competition's track: tied to the device (no address in the key); a post with no device is locked out of a name a device holds
-    const { rank, best, rows, error } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
+    const { rank, best, rows, error, copy } = boardsOn(env) ? await remoteBoards(env).raceAdd(p.entry, now) : await addTime(kv, p.entry, now);
     if (error) { // address_full (the address holds its five rows and this would be a sixth), name_taken or copied_path
-      console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name }));
+      console.log('race reject', JSON.stringify({ error, ms: p.entry.ms, name: p.entry.name, ...(copy ? { signal: copy.signal, value: copy.value, rank: copy.rank } : {}) })); // which copy signal fired against which rank; never a key
       return json({ error }, 409, origin);
     }
     console.log('race post', JSON.stringify({ name: p.entry.name, ms: p.entry.ms, rank, best }));

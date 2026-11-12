@@ -80,9 +80,6 @@ export const TIGHT_D = 0.05, RUN_D = 0.1;
 // The worker refuses at either; the review flags near_copy at the lower pair (thresholds and margins: copilot-check
 // final-fix-report.md, Round 2)
 export const COPY_TIGHT = 0.5, COPY_RUN = 200, NEAR_TIGHT = 0.45, NEAR_RUN = 150;
-// The cheap pre-filter before any full comparison: PRE_N samples spaced evenly along the new lap, at least half within PRE_D m
-export const PRE_N = 32, PRE_D = 1;
-
 /** One way, a to b: `tight`, the share of a's samples within TIGHT_D m of b's path; `run`, the longest stretch of a (metres
  * along a) whose consecutive samples all lie within RUN_D m, with where it runs (`from`, `to`, metres along a); `share`, the
  * share within `d` m (COPY_D). Null when either trace has fewer than two samples. */
@@ -99,37 +96,18 @@ export function tightOf(a, b, { d = COPY_D } = {}) {
   return { tight: r(tight / x.length), run: Math.round(run), from: Math.round(from), to: Math.round(to), share: r(near / x.length) };
 }
 
-/** The pre-filter: whether at least half of PRE_N samples spaced evenly along a lie within PRE_D m of b's path. */
-export function nearAtAll(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) return false;
-  const ca = lengths(a), cb = lengths(b), ta = ca[a.length - 1] || 1, tb = cb[b.length - 1];
-  let hits = 0, i = 0, j = 0;
-  for (let n = 0; n < PRE_N; n++) {
-    const s = ((n + 0.5) / PRE_N) * ta;
-    while (i < a.length - 1 && ca[i] < s) i++;
-    const at = (ca[i] / ta) * tb;
-    while (j < b.length - 2 && cb[j + 1] < at) j++;
-    let best = Infinity;
-    for (let k = Math.max(0, j - MATCH_SEGS); k <= Math.min(b.length - 2, j + MATCH_SEGS); k++) {
-      if (cb[k + 1] < at - MATCH_WINDOW || cb[k] > at + MATCH_WINDOW) continue;
-      best = Math.min(best, segDist(a[i][1], a[i][2], b[k][1], b[k][2], b[k + 1][1], b[k + 1][2]));
-    }
-    if (best <= PRE_D) hits++;
-  }
-  return hits * 2 >= PRE_N;
-}
-
 /** The worker's verdict on a new lap `a` against a board row `b`: null when it is not a copy, else which signal fired:
- * 'share' (isCopy, both ways), 'tight' or 'run' (tightOf against COPY_TIGHT, COPY_RUN), with the numbers. The pre-filter
- * runs first, so most rows cost PRE_N lookups. Worst case per row: PRE_N + 2 x 600 lookups of at most 2 * MATCH_SEGS + 1
- * segments each, about 80,000 segment distances; 100 rows about 8 million. */
+ * 'tight' or 'run' (tightOf against COPY_TIGHT, COPY_RUN) or 'share' (both ways within COPY_D), with `value` (the share within
+ * 0.05 m, the run in metres, or the share within 0.3 m) and tightOf's numbers. No pre-filter: a filter on fixed sample places can
+ * be dodged by moving just those samples (final review round 3 R1), so every row gets the full walk, bounded per pair by the
+ * search window. Worst case per row: 2 x 600 lookups of at most 2 * MATCH_SEGS + 1 segments, about 78,000 segment distances;
+ * 100 rows about 7.8 million. */
 export function copyVerdict(a, b, { tightAt = COPY_TIGHT, runAt = COPY_RUN, share = COPY_SHARE } = {}) {
-  if (!nearAtAll(a, b)) return null;
   const t = tightOf(a, b);
   if (!t) return null;
-  if (t.tight >= tightAt) return { why: 'tight', ...t };
-  if (t.run >= runAt) return { why: 'run', ...t };
+  if (t.tight >= tightAt) return { why: 'tight', value: t.tight, ...t };
+  if (t.run >= runAt) return { why: 'run', value: t.run, ...t };
   // the share both ways: a's is known from tightOf, so only b's is walked (with the early stop)
-  if (t.share >= share && oneWay(b, lengths(b), a, lengths(a), COPY_D, Math.floor(b.length * (1 - share))) !== null) return { why: 'share', ...t };
+  if (t.share >= share && oneWay(b, lengths(b), a, lengths(a), COPY_D, Math.floor(b.length * (1 - share))) !== null) return { why: 'share', value: t.share, ...t };
   return null;
 }
