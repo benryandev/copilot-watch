@@ -175,7 +175,7 @@ async function adminApi(req, env, url, { now, fetchFn, handleMs }, origin) {
   const path = url.pathname;
   if (req.method === 'GET' && path === '/comp/preview-key') { // the only place the key is ever returned
     const key = await previewKey(env);
-    return json({ key, link: 'https://strikedrive.xyz/?track=enzo&enzo=1&preview=' + key }, 200, origin);
+    return json({ key, link: 'https://strikedrive.xyz/?track=enzo&enzo=1#preview=' + key }, 200, origin);
   }
   if (url.searchParams.get('comp') !== c.id) return json({ error: 'unknown_comp' }, 404, origin);
 

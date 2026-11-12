@@ -576,7 +576,7 @@ test('GET /comp/preview-key needs the admin header and is the only place the key
     assert.equal((await wf(e, 'GET', '/comp/preview-key', { hdr: k })).status, 403, 'the preview key is not admin');
     const r = await wf(e, 'GET', '/comp/preview-key', { admin: true });
     assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { key: k, link: `https://strikedrive.xyz/?track=enzo&enzo=1&preview=${k}` });
+    assert.deepEqual(await r.json(), { key: k, link: `https://strikedrive.xyz/?track=enzo&enzo=1#preview=${k}` });
     await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: k });
     await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: 'bad' });
   } finally { [console.log, console.warn] = orig; }
