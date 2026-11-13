@@ -3,19 +3,20 @@
 // its own socket and device token, speaking the protocol the page speaks (site ecosystem/js/peers.js): a hi like hiMessage(),
 // poses at 10 Hz while moving (peers-math.js SEND_MS), pings for the round trip. No dependencies: Node's own WebSocket.
 //
-//   node tools/load/world-load.mjs [--url ws://127.0.0.1:8787/ws] [--drivers 250 | --steps 50,100,150,200,250]
-//        [--duration 60] [--ramp 20] [--gap 8] [--ping-ms 10000] [--per-ip 1] [--admin test] [--out file.json]
+//   LOAD_KEY=<16 hex> node tools/load/world-load.mjs [--url ws://127.0.0.1:8787/ws?room=load] [--drivers 250 | --steps 50,100,150,200,250]
+//        [--duration 60] [--ramp 20] [--gap 8] [--ping-ms 10000] [--per-ip 1] [--out file.json] [--remote-ok]
 //   node tools/load/world-load.mjs --bench [--steps 50,100,150,200,250]   (no network: the room's flush, timed in Node)
 //
-// Local by default: any host but localhost / 127.0.0.1 / ::1 is refused unless --remote-ok is given (a production run needs
-// the owner's go, see .superpowers/load/world-load-report.md). Against wrangler dev, start it with the load-test switch so one
-// machine may open more than four sockets and more than WORLD_MAX of them:
-//   pnpm run dev:world --var WORLD_LOADTEST:1 --var WORLD_LOADTEST_MAX:300
-// and pass --admin test (the dev script's RACE_ADMIN_TOKEN) so the room honours x-load-ip. Without the switch the run
-// still works and measures the caps as they stand (refusals 'ip' after four sockets).
+// It drives the load room (?room=load, the default), which no visitor sees: its key comes from the env var LOAD_KEY, never
+// from the command line (GET /load-key with the admin header returns it; locally `pnpm run dev:world` sets the admin token
+// "test"). In the load room each driver names its address in x-load-ip, so one machine may hold hundreds of sockets.
+// Any host but localhost / 127.0.0.1 / ::1 is refused unless --remote-ok is given. A run stops at the first step where ping
+// p95 passes 500 ms, relay p95 passes 1 s, or the server closes a socket with any code but 1000, and says why.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { socketUrl, hostAllowed, abortWhy } from './world-load-lib.mjs';
 import { randomBytes } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
@@ -24,7 +25,7 @@ const argv = process.argv.slice(2);
 const flag = n => argv.includes('--' + n);
 const opt = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : d; };
 const A = {
-  url: opt('url', 'ws://127.0.0.1:8787/ws'),
+  url: opt('url', 'ws://127.0.0.1:8787/ws?room=load'),
   drivers: Number(opt('drivers', 250)),
   steps: opt('steps', null),
   duration: Number(opt('duration', 60)), // s of steady driving per step, after the ramp
@@ -33,7 +34,6 @@ const A = {
   pingMs: Number(opt('ping-ms', 10_000)), // the page pings every 10 s (peers.js PING_MS)
   sendMs: Number(opt('send-ms', 100)), // the page's pose interval while moving (peers-math.js SEND_MS)
   perIp: Number(opt('per-ip', 1)), // drivers sharing one x-load-ip address
-  admin: opt('admin', null), // the admin token, sent as x-race-admin so the room honours x-load-ip (load-test switch only)
   origin: opt('origin', 'http://localhost:8766'), // one of RACE_ORIGINS (src/race.js)
   zone: opt('zone', 'hub'), // Enzo is in the hub world: the page joins zone "hub" (site entries.js)
   out: opt('out', null),
@@ -103,7 +103,7 @@ function makeDriver(i, n, run) {
     s: (i / n) * LINE.len, pace: 0.85 + Math.random() * 0.15, lat: (Math.random() * 2 - 1) * 4, // spread round the lap, 85-100 % pace, ±4 m off the line
     ws: null, timers: [], opened: false, joined: false, sent: 0, recv: 0, bytes: 0, sentPoses: new Map(), lastT: 0 };
   const headers = { origin: A.origin, 'user-agent': 'world-load' };
-  if (A.admin) { headers['x-race-admin'] = A.admin; headers['x-load-ip'] = d.ip; }
+  if (LOAD_ROOM) headers['x-load-ip'] = d.ip; // the load room keys each socket by this; the main room ignores it
   const pose = now => {
     const dt = d.lastT ? (now - d.lastT) / 1000 : 0; d.lastT = now;
     const idx = Math.floor(d.s / LINE.step) % LINE.p.length, p = LINE.p[idx];
@@ -117,7 +117,7 @@ function makeDriver(i, n, run) {
   const send = m => { try { d.ws.send(JSON.stringify(m)); d.sent++; run.sentMsgs++; } catch { /* closing */ } };
   d.start = () => {
     let ws;
-    try { ws = new WebSocket(A.url, { headers }); } catch (e) { run.refused.push({ i, reason: 'throw:' + e.message }); return; }
+    try { ws = new WebSocket(WS_URL, { headers }); } catch (e) { run.refused.push({ i, reason: 'throw:' + e.message }); return; }
     d.ws = ws;
     ws.addEventListener('open', () => {
       d.opened = true; run.opened++;
@@ -159,8 +159,8 @@ function makeDriver(i, n, run) {
 }
 // A refused upgrade has no status in WebSocket's events: ask once over plain HTTP what the room says (403 {"error":"full"}, ...)
 function probe(d, headers, run) {
-  const u = new URL(A.url.replace(/^ws/, 'http'));
-  const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, headers: { ...headers, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': randomBytes(16).toString('base64') } });
+  const u = new URL(WS_URL.replace(/^ws/, 'http'));
+  const req = (u.protocol === 'https:' ? httpsRequest : httpRequest)({ host: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers: { ...headers, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': randomBytes(16).toString('base64') } });
   const done = reason => { run.refusedPending--; run.refused.push({ i: d.i, reason }); };
   req.on('response', res => { let b = ''; res.on('data', c => { b += c; }); res.on('end', () => { let e = b; try { e = JSON.parse(b).error ?? b; } catch { /* text */ } done(`${res.statusCode} ${String(e).slice(0, 60)}`); }); });
   req.on('upgrade', (res, sock) => { sock.destroy(); done('refused, then accepted on the probe (transient)'); });
@@ -218,24 +218,31 @@ async function step(n) {
 }
 
 // ---------- main ----------
+let WS_URL = null, LOAD_ROOM = false;
 async function main() {
   if (A.bench) { const r = await bench(); if (A.out) writeFileSync(A.out, JSON.stringify(r, null, 2)); return; }
   const host = new URL(A.url).hostname;
-  if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(host) && !A.remoteOk) { console.error(`refusing ${host}: local only without --remote-ok (a production run needs the owner's go)`); process.exit(2); }
-  console.log(`world-load: ${A.url}, steps ${STEPS.join(', ')}, ramp ${A.ramp} s, steady ${A.duration} s, poses every ${A.sendMs} ms, pings every ${A.pingMs} ms, ${A.admin ? 'x-load-ip on' : 'no admin token: one address for all'}; lap ${LINE.len} m modelled ${LINE.lapS} s`);
+  if (!hostAllowed(A.url, A.remoteOk)) { console.error(`refusing ${host}: local only without --remote-ok (a production run needs the owner's go)`); process.exit(2); }
+  try { WS_URL = socketUrl(A.url); } catch (e) { console.error(e.message); process.exit(2); }
+  LOAD_ROOM = new URL(A.url).searchParams.get('room') === 'load';
+  console.log(`world-load: ${A.url}${LOAD_ROOM ? ' (key from LOAD_KEY)' : ''}, steps ${STEPS.join(', ')}, ramp ${A.ramp} s, steady ${A.duration} s, poses every ${A.sendMs} ms, pings every ${A.pingMs} ms, ${LOAD_ROOM ? 'x-load-ip on' : 'the main room: one address for all'}; lap ${LINE.len} m modelled ${LINE.lapS} s`);
   const results = [];
+  let stopped = null;
   for (let k = 0; k < STEPS.length; k++) {
     if (k) await sleep(A.gap * 1000);
     const r = await step(STEPS[k]);
     results.push(r);
     console.log(`\n${r.drivers} drivers: joined ${r.joined}, live at end ${r.liveAtEnd}, refused ${r.refused} ${JSON.stringify(r.refusedBy)}, server closed ${JSON.stringify(r.serverClosed)}`);
     console.log(`  rtt ms p50/p95/p99/max ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max}; relay ${r.relayMs.p50}/${r.relayMs.p95}/${r.relayMs.p99}/${r.relayMs.max}; own poses back ${r.ownPoseReturn}`);
-    console.log(`  per client ${r.perClientPerSec.msgs} msg/s ${r.perClientPerSec.kbytes} KB/s; room in ${r.roomPerSec.inbound}/s out ${r.roomPerSec.outbound}/s (${r.roomPerSec.outboundMB} MB/s); workerd ${JSON.stringify(r.workerdCpu)}; generator lag p99 ${r.loadGenLoopLagMs.p99} ms${r.warning ? ' WARNING' : ''}`);
+    console.log(`  per client ${r.perClientPerSec.msgs} msg/s ${r.perClientPerSec.kbytes} KB/s; rows per snapshot ${r.rowsPerSnapshot}; room in ${r.roomPerSec.inbound}/s out ${r.roomPerSec.outbound}/s (${r.roomPerSec.outboundMB} MB/s); workerd ${JSON.stringify(r.workerdCpu)}; generator lag p99 ${r.loadGenLoopLagMs.p99} ms${r.warning ? ' WARNING' : ''}`);
+    const why = abortWhy(r);
+    if (why) { stopped = { afterStep: r.drivers, why }; console.log(`\nSTOPPED after the ${r.drivers}-driver step: ${why}`); break; }
   }
-  console.log('\n| drivers | joined | refused | server closed | rtt p50/p95/p99/max ms | relay p50/p95 ms | msg/s per client | KB/s per client | room in/out msg/s | workerd cores |');
-  console.log('|---|---|---|---|---|---|---|---|---|---|');
-  for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
-  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, results };
+  console.log('\n| drivers | joined | refused | server closed | rtt p50/p95/p99/max ms | relay p50/p95 ms | msg/s per client | KB/s per client | rows per snapshot | room in/out msg/s | workerd cores |');
+  console.log('|---|---|---|---|---|---|---|---|---|---|---|');
+  for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.rowsPerSnapshot} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
+  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, stopped, results };
   if (A.out) { writeFileSync(A.out, JSON.stringify(report, null, 2)); console.log(`\nwritten ${A.out}`); }
+  if (stopped) process.exitCode = 3;
 }
-main().then(() => process.exit(0), e => { console.error(e); process.exit(1); });
+main().then(() => process.exit(process.exitCode ?? 0), e => { console.error(e); process.exit(1); });
