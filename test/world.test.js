@@ -152,6 +152,7 @@ test('room: close broadcasts leave and count; a leaver frees their name', () => 
 });
 
 test('room: open refuses when full, over 4 per ip, or blocked', () => {
+  assert.equal(WORLD_MAX, 300, 'the room holds 300 (13 Nov 2026: a 250-driver crowd at the Enzo launch, with room to spare)');
   const r = room();
   for (let i = 0; i < WORLD_MAX; i++) assert.equal(r.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
   assert.deepEqual(r.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
