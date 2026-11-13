@@ -51,25 +51,29 @@ const r1 = x => (x == null ? null : Math.round(x * 10) / 10), r2 = x => Math.rou
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- bench: the room's own flush, no network ----------
+// Times flush() (which, over WORLD_NEAR_FROM movers, cuts each recipient its nearest rows) and the serialising deliver() does
+// (once per distinct message, src/world.js wireOf), and counts the bytes each recipient gets. Drivers sit on the Enzo line.
 async function bench() {
-  const { Room } = await import('../../src/world.js');
+  const { Room, wireOf } = await import('../../src/world.js');
   const rows = [];
   for (const n of STEPS) {
     const room = new Room({ max: n + 1 });
     for (let i = 0; i < n; i++) { room.open('d' + i, { ipKey: 'k' + i }, 0); room.onMessage('d' + i, JSON.stringify({ t: 'hi', v: 1, name: 'Load ' + i, zone: 'hub', raceTracks: true }), 0); }
     let t = 1000;
-    const pose = i => { const p = LINE.p[(i * 7) % LINE.p.length]; return JSON.stringify({ t: 'p', x: p[0], z: p[1], h: p[2], s: p[3] }); };
-    const flushes = [], perRecipient = [], once = [];
+    const pose = (i, k) => { const p = LINE.p[(Math.floor((i / n) * LINE.p.length) + k * 2) % LINE.p.length]; return JSON.stringify({ t: 'p', x: p[0], z: p[1], h: p[2], s: p[3] }); }; // spread evenly round the lap, 2 points (4 m) a flush
+    const flushes = [], sers = [];
     for (let k = 0; k < 60; k++) {
       t += 100;
-      for (let i = 0; i < n; i++) { room.players.get('d' + i).times.length = 0; room.lastSnap = t; room.onMessage('d' + i, pose(i + k), t); }
+      for (let i = 0; i < n; i++) { room.players.get('d' + i).times.length = 0; room.lastSnap = t; room.onMessage('d' + i, pose(i, k), t); }
       const t0 = performance.now(); const f = room.flush(t + 100); const t1 = performance.now();
-      let bytes = 0; for (const [, m] of f.out) bytes += JSON.stringify(m).length; const t2 = performance.now(); // what deliver() does: one stringify per recipient
-      const seen = new Map(); for (const [, m] of f.out) if (!seen.has(m)) seen.set(m, JSON.stringify(m)); const t3 = performance.now(); // one per snapshot
-      if (k >= 10) { flushes.push(t1 - t0); perRecipient.push(t2 - t1); once.push(t3 - t2); }
-      if (k === 59) rows.push({ drivers: n, msgsPerFlush: f.out.length, bytesPerSnapshot: Math.round(bytes / f.out.length), bytesPerFlush: bytes,
-        flushMsP50: r2(pct(flushes, 0.5)), stringifyPerRecipientMsP50: r2(pct(perRecipient, 0.5)), stringifyOnceMsP50: r2(pct(once, 0.5)),
-        cpuMsPerSecondAt10Hz: r1(10 * (pct(flushes, 0.5) + pct(perRecipient, 0.5))) });
+      const seen = new Map(); let bytes = 0;
+      for (const [, m] of f.out) { let s = seen.get(m); if (s === undefined) seen.set(m, (s = wireOf(m))); bytes += s.length; } // what deliver() does
+      const t2 = performance.now();
+      if (k >= 10) { flushes.push(t1 - t0); sers.push(t2 - t1); }
+      if (k === 59) rows.push({ drivers: n, msgsPerFlush: f.out.length, distinctPayloads: seen.size, bytesPerRecipient: Math.round(bytes / f.out.length), bytesPerFlush: bytes,
+        rowsPerRecipient: r1(f.out.reduce((a, [, m]) => a + m.p.length, 0) / f.out.length),
+        flushMsP50: r2(pct(flushes, 0.5)), flushMsP95: r2(pct(flushes, 0.95)), serialiseMsP50: r2(pct(sers, 0.5)),
+        cpuMsPerSecondAt10Hz: r1(10 * (pct(flushes, 0.5) + pct(sers, 0.5))), kbPerVisitorPerSecondAt10Hz: r1((bytes / f.out.length) * 10 / 1024) });
     }
   }
   console.table(rows);
