@@ -6,7 +6,7 @@ import { World } from '../src/world-worker.js';
 import { Room, RACE_JOIN_MS, RACE_GO_LEAD_MS, WORLD_POSE_MAX_HZ } from '../src/world.js';
 import { memKV } from './kv-mem.js';
 
-const fakeCtx = () => { const store = new Map(); const ctx = { alarms: [], storage: { get: async k => store.get(k), put: async (k, v) => store.set(k, v), setAlarm: async t => ctx.alarms.push(t) }, getWebSockets: () => [], acceptWebSocket: () => {}, blockConcurrencyWhile: f => f() }; return ctx; };
+const fakeCtx = () => { const store = new Map(); const ctx = { alarms: [], storage: { get: async k => store.get(k), put: async (k, v) => store.set(k, v), setAlarm: async t => ctx.alarms.push(t), getAlarm: async () => ctx.alarms.at(-1) ?? null }, getWebSockets: () => [], acceptWebSocket: () => {}, blockConcurrencyWhile: f => f() }; return ctx; };
 
 test('an alarm runs what was due at its scheduled time even when the room\'s clock lags behind it, so it never loops', async () => {
   const realNow = Date.now;
@@ -21,6 +21,7 @@ test('an alarm runs what was due at its scheduled time even when the room\'s clo
   assert.equal(due, t0 + RACE_JOIN_MS - RACE_GO_LEAD_MS);
   try {
     w.alarmAt = due; // the alarm the room set
+    w.woke = false; // set by this instance after other events (an alarm that woke a fresh instance is world-alarm-wake.test.js)
     Date.now = () => due - 450; // the room's clock 450 ms behind when it fires
     await w.alarm();
     assert.equal(w.room.race.state, 'countdown', 'the countdown started on time');

@@ -2,7 +2,7 @@
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
 // trading alerts. One Durable Object ("main") holds everyone connected (a second, "load", is for load tests only, see below);
 // src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, LOAD_ON_KEY, LOAD_ON_TTL_MS, offChecker, kvFlag, wireOf } from './world.js';
+import { Room, WORLD_ALARM_LEAD_MS, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, LOAD_ON_KEY, LOAD_ON_TTL_MS, offChecker, kvFlag, wireOf } from './world.js';
 import { RACE_ORIGINS, RACE_ADMIN_HEADER, hashHex } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
@@ -158,6 +158,12 @@ export class World {
       this.raceStored = JSON.stringify(stored ?? null); // what storage holds: a write only when the race differs from it
       this.room.restoreRace(stored); // a live race survives eviction
       await this.writeRace();
+      // The alarm already in storage was set before this instance existed. If an alarm is what woke it, that is the one firing, and
+      // its time is the only true scheduled time for alarm(); an arm made here comes after the fire (review OG-I1). Until any other
+      // event arrives, this instance counts as woken by the alarm.
+      const set = await ctx.storage.getAlarm();
+      this.alarmAt = this.wokeAlarm = typeof set === 'number' ? set : null;
+      this.woke = true;
       await this.armAlarm();
     });
   }
@@ -194,9 +200,13 @@ export class World {
     // Whatever was due at the alarm's own time is due now, even if the room's clock lags real time (13 Nov 2026, review R-I1:
     // Date.now() in a busy Durable Object moves only between events and ran 0.5 s behind at 250 drivers; the alarm fires on real
     // time, so 'not due yet' re-armed it in the past, in a loop, until the clock caught up, and every race step was late by the lag)
-    const scheduled = this.alarmAt;
+    // The scheduled time is the one the firing alarm was set for: on an instance this alarm woke, what storage held before the
+    // constructor armed anything (review OG-I1: the constructor's own arm is later, and ran race steps up to 60 s early); and as a
+    // belt it may lead the clock by WORLD_ALARM_LEAD_MS at most.
+    const scheduled = this.woke ? this.wokeAlarm : this.alarmAt;
+    this.woke = false;
     this.alarmAt = null; // it just fired
-    const now = Date.now(), due = Math.max(now, scheduled ?? 0); // the race's steps by the alarm's time; the idle reaper by the clock
+    const now = Date.now(), due = Math.max(now, Math.min(scheduled ?? 0, now + WORLD_ALARM_LEAD_MS)); // race steps by the alarm's time; the reaper by the clock
     const k = this.room.reap(now);
     this.deliver(k.out); this.churnLater();
     for (const id of k.closed) { try { this.sockets.get(id)?.close(1001, 'idle'); } catch { /* gone */ } this.sockets.delete(id); }
@@ -231,6 +241,7 @@ export class World {
 
   async fetch(req) {
     await this.ready;
+    this.woke = false; // another event first: an alarm later is one this instance armed
     const { pathname } = new URL(req.url);
     const now = Date.now();
     if (pathname === '/ws') {
@@ -279,6 +290,7 @@ export class World {
 
   async webSocketMessage(ws, message) {
     await this.ready;
+    this.woke = false;
     const id = this.idOf(ws);
     if (!id) return ws.close(1008, 'unknown');
     if (await this.paused(Date.now())) return this.pauseAll();
@@ -304,6 +316,6 @@ export class World {
     this.writeRace().catch(() => {});
   }
 
-  async webSocketClose(ws) { await this.ready; const id = this.idOf(ws); if (id) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); this.churnLater(); if (c.raceChanged) await this.raceChanged(); } }
+  async webSocketClose(ws) { await this.ready; this.woke = false; const id = this.idOf(ws); if (id) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); this.churnLater(); if (c.raceChanged) await this.raceChanged(); } }
   async webSocketError(ws) { return this.webSocketClose(ws); }
 }
