@@ -104,6 +104,11 @@ export const LOAD_ROOM_MAX = 300; // sockets in the load room (world-worker.js),
 export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms
+// ── Joins, leaves and the count (13 Nov 2026, review R-I2: 250 leaving together sent about 125,000 frames in 2 s and Cloudflare
+// closed sockets with 1013). A page that says `batch: true` in hi gets them gathered into one shared `roster` frame per flush,
+// { join?: [views], leave?: [ids] }; a page from before keeps the single join and leave frames. The count `n` goes to everyone at
+// most once per WORLD_COUNT_MS while it changes, and once more when it settles. A joiner's own ok stays immediate. ──
+export const WORLD_COUNT_MS = 1000;
 // ── Interest filtering in a crowd (13 Nov 2026, the Enzo launch) ──
 // Up to WORLD_NEAR_FROM movers in a zone, everyone there gets every mover's row (the one snapshot, as always). Above it, and
 // until the zone falls below WORLD_NEAR_LEAVE (so a crowd hovering at 60 does not flip), each recipient whose page said
@@ -206,7 +211,9 @@ export class Room {
     this.driverN = 0;
     this.lastSnap = -Infinity;
     this.dirty = new Set();
-    this.crowded = new Set(); // zones in crowd mode (entered above WORLD_NEAR_FROM movers, left below WORLD_NEAR_LEAVE)
+    this.crowded = new Set();
+    this.churn = { join: [], leave: [] }; // for batch pages, sent at the next flush
+    this.countDirty = false; this.countAt = -Infinity; // the count, sent at most once per WORLD_COUNT_MS // zones in crowd mode (entered above WORLD_NEAR_FROM movers, left below WORLD_NEAR_LEAVE)
     this.race = null; // the live race, if any (see openRace)
     this.raceTracks = [...raceTracks]; // the tracks a race may run on (a test seam; WORLD_RACE_TRACKS)
   }
@@ -230,14 +237,14 @@ export class Room {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
     if (this.players.size >= this.max) return { ok: false, error: 'full' };
-    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
+    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }
 
   /** What the shell stores on the socket so the roster survives hibernation. */
   attachment(id) {
     const p = this.players.get(id);
-    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
+    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}), ...(p.batch ? { bt: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
   }
 
   /** Rebuild joined players from stored attachments after a wake-up. */
@@ -245,9 +252,42 @@ export class Room {
     for (const e of entries) {
       if (!e?.id) continue;
       // Last heard is what the attachment says (refreshed every 30 s of messages), else when it joined: a wake-up must not make a dead socket look alive
-      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
+      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, batch: e.bt === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
       this.colourN++;
     }
+  }
+
+  /** A player joined: pages from before hear the single join now; batch pages in the next roster; the count is due. */
+  announceJoin(p) {
+    const view = { id: p.id, name: p.name, colour: p.colour, zone: p.zone, ...carOf(p) };
+    this.churn.join.push(view); this.countDirty = true;
+    return this.joined().filter((o) => o.id !== p.id && !o.batch).map((o) => msg(o.id, { t: 'join', ...view }));
+  }
+  /** A player left: pages from before hear the single leave now; batch pages in the next roster (or never, if its join had not
+   * gone out yet); the count is due. */
+  announceLeave(id) {
+    const k = this.churn.join.findIndex((v) => v.id === id);
+    if (k >= 0) this.churn.join.splice(k, 1); else this.churn.leave.push(id);
+    this.countDirty = true;
+    return this.joined().filter((o) => !o.batch).map((o) => msg(o.id, { t: 'leave', id }));
+  }
+  /** When the shell should next call flush() for joins, leaves or the count waiting to go out, in ms from `now`, or null. */
+  pendingIn(now) {
+    let w = null;
+    if (this.churn.join.length || this.churn.leave.length) w = Math.max(0, WORLD_SNAPSHOT_MS - (now - this.lastSnap));
+    if (this.countDirty) { const c = Math.max(0, WORLD_COUNT_MS - (now - this.countAt)); w = w === null ? c : Math.min(w, c); }
+    return w;
+  }
+  /** The roster frame and the count due at `now`, to send before any snapshot. */
+  churnOut(now) {
+    const out = [];
+    if (this.churn.join.length || this.churn.leave.length) {
+      const m = { t: 'roster', ...(this.churn.join.length ? { join: this.churn.join } : {}), ...(this.churn.leave.length ? { leave: this.churn.leave } : {}) };
+      for (const o of this.players.values()) if (o.joined && o.batch) out.push(msg(o.id, m));
+      this.churn = { join: [], leave: [] };
+    }
+    if (this.countDirty && now - this.countAt >= WORLD_COUNT_MS) { const n = this.count(); for (const o of this.players.values()) if (o.joined) out.push(msg(o.id, n)); this.countDirty = false; this.countAt = now; }
+    return out;
   }
 
   broadcast(m, except = null) { return this.joined().filter(p => p.id !== except).map(p => msg(p.id, m)); }
@@ -299,12 +339,13 @@ export class Room {
       p.zone = parseZone(m.zone); // set once, on hi: a venue is its own page, so changing zone is a new socket
       p.raceTracks = m.raceTracks === true; // a page that sends race.open with its track and can drive to any race track
       p.nearOk = m.near === true; // a page that puts away the cars named in a snapshot's o: it may get the crowd's cut
+      p.batch = m.batch === true; // a page that reads the roster frame: it gets joins and leaves gathered, once per flush
       p.joined = true; p.bad = 0;
       const peers = this.joined().filter(o => o !== p).map(o => this.peerView(o));
       const race = this.race && this.race.state !== 'done' && this.seesRace(p, this.race) ? { ...this.raceView(), t: undefined, state: this.race.state, order: this.order() } : null;
       if (race) delete race.t;
       const res = { out: [...dupOut, msg(id, { t: 'ok', id, name: p.name, colour: p.colour, now, peers, zones: this.zones(), race }),
-        ...this.broadcast({ t: 'join', id, name: p.name, colour: p.colour, zone: p.zone, ...carOf(p) }, id), ...this.broadcast(this.count(), id)] };
+        ...this.announceJoin(p)] };
       if (dups.length) res.closeOthers = dups.map(o => ({ id: o.id, reason: 'dup' })); // the shell closes these sockets
       if (dupRace) res.raceChanged = true;
       return res;
@@ -496,7 +537,8 @@ export class Room {
    * The movers are grouped by zone in one pass over `dirty`; nothing per zone is kept between flushes. In a zone with more
    * than WORLD_NEAR_FROM movers (players with a pose) each recipient gets its own cut instead (nearSnap). */
   flush(now) {
-    if (!this.dirty.size) return { out: [] };
+    const churn = this.churnOut(now);
+    if (!this.dirty.size) return { out: churn };
     const snaps = new Map(); // zone → { t: 's', now, p }
     for (const id of this.dirty) {
       const q = this.players.get(id);
@@ -518,6 +560,7 @@ export class Room {
     }
     const crowd = new Map(); // zone → { rows: id → [row, its JSON] } for a zone in crowd mode, built when first needed
     const out = [];
+    out.push(...churn);
     for (const o of this.players.values()) {
       const s = o.joined && snaps.get(o.zone);
       if (!s) continue;
@@ -582,7 +625,7 @@ export class Room {
     this.players.delete(id);
     this.dirty.delete(id);
     if (!p.joined) return { out: [] };
-    return { out: [...race.out.filter(([to]) => to !== id), ...this.broadcast({ t: 'leave', id }), ...this.broadcast(this.count())], raceChanged: !!race.raceChanged };
+    return { out: [...race.out.filter(([to]) => to !== id), ...this.announceLeave(id)], raceChanged: !!race.raceChanged };
   }
 
   /** Drop sockets nothing has been heard from for WORLD_IDLE_MS: browsers killed without a close frame. The shell closes them. */

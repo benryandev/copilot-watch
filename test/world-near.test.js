@@ -8,10 +8,15 @@ import { Room, WORLD_NEAR_FROM, WORLD_NEAR_LEAVE, WORLD_NEAR, WORLD_NEAR_KEEP, W
 const hi = (r, id, now = 0, extra = {}) => { r.open(id, { ipKey: 'k' + id }, now); return r.onMessage(id, JSON.stringify({ t: 'hi', v: 1, name: 'N' + id, raceTracks: true, near: true, ...extra }), now); };
 const place = (r, id, x, z = 0, at = 900) => { r.players.get(id).pose = { ok: true, x, z, h: 0, s: 3, j: false, at }; r.dirty.add(id); };
 const id = i => 'd' + String(i).padStart(3, '0');
+// joins, leaves and the count go out in flushes (world-churn.test.js); these tests are about snapshots, so the churn is sent
+// and dropped first, and only snapshot frames are counted
+const settle = (r) => { r.churn = { join: [], leave: [] }; r.countDirty = false; };
+const flushS = (r, now) => { const f = r.flush(now); return { out: f.out.filter(([, m]) => m.t === 's') }; };
 /** n players in the hub, d000 at x 0, d001 at x 2, ... all moving this flush. */
 function crowd(n, { zone } = {}) {
   const r = new Room({ max: 1000 });
   for (let i = 0; i < n; i++) hi(r, id(i), 0, zone ? { zone } : {});
+  settle(r);
   for (let i = 0; i < n; i++) place(r, id(i), i * 2);
   return r;
 }
@@ -26,7 +31,7 @@ test('near: at 60 movers or fewer every recipient gets the one zone snapshot, by
   for (const n of [1, 2, 59, 60]) {
     const r = crowd(n);
     const dirty = [...r.dirty];
-    const f = r.flush(1000);
+    const f = flushS(r, 1000);
     // What flush() sent before interest filtering: one object per zone, every mover's row in arrival order, to every joined player there
     const expect = JSON.stringify({ t: 's', now: 1000, p: dirty.map(d => { const q = r.players.get(d).pose; return [d, q.x, q.z, q.h, q.s, 0, 0, 1000 - q.at]; }) });
     assert.equal(f.out.length, n);
@@ -38,7 +43,7 @@ test('near: at 60 movers or fewer every recipient gets the one zone snapshot, by
 
 test('near: over 60, a recipient gets itself and its nearest 40; on its first filtered flush the rest are named in o', () => {
   const r = crowd(100);
-  const f = r.flush(1000);
+  const f = flushS(r, 1000);
   assert.equal(f.out.length, 100);
   const got = rowsTo(f.out, id(0));
   assert.deepEqual(got.sort(), Array.from({ length: 41 }, (_, i) => id(i)), 'd000 itself and d001..d040');
@@ -49,15 +54,15 @@ test('near: over 60, a recipient gets itself and its nearest 40; on its first fi
   for (const [, m] of f.out) assert.equal(m[WIRE], JSON.stringify(m));
   // the next flush: the same set, nothing more in o
   for (let i = 0; i < 100; i++) place(r, id(i), i * 2);
-  const g = r.flush(1100);
+  const g = flushS(r, 1100);
   assert.equal(rowsTo(g.out, id(0)).length, 41); assert.deepEqual(oTo(g.out, id(0)), []);
   assert.ok(g.out.every(([, m]) => !('o' in m)));
 });
 
 test('near: hysteresis, a mover enters at rank 40 or nearer and stays until it is beyond rank 48', () => {
   const r = crowd(100);
-  r.flush(1000); // d000's set: d001..d040
-  const step = (moves, now) => { for (let i = 0; i < 100; i++) place(r, id(i), i * 2); for (const [d, x] of moves) place(r, d, x); return r.flush(now); };
+  flushS(r, 1000); // d000's set: d001..d040
+  const step = (moves, now) => { for (let i = 0; i < 100; i++) place(r, id(i), i * 2); for (const [d, x] of moves) place(r, d, x); return flushS(r, now); };
   // d040 drifts back to rank 46 (between d045 and d046): still sent to d000, and d041, now rank 40, comes in beside it
   let f = step([[id(40), 90.5]], 1100);
   assert.ok(rowsTo(f.out, id(0)).includes(id(40)), 'kept at rank 46');
@@ -79,16 +84,16 @@ test('near: hysteresis, a mover enters at rank 40 or nearer and stays until it i
 test('near: a recipient with no pose yet gets the first 40 movers in the room\'s order, and the rest in o', () => {
   const r = crowd(80);
   hi(r, 'new');
-  const f = r.flush(1000);
+  const f = flushS(r, 1000);
   assert.deepEqual(rowsTo(f.out, 'new'), Array.from({ length: 40 }, (_, i) => id(i)));
   assert.equal(oTo(f.out, 'new').length, 40);
 });
 
 test('near: only movers this flush are sent, a quiet near car is not replaced by a far one', () => {
   const r = crowd(100);
-  r.flush(1000);
+  flushS(r, 1000);
   for (let i = 0; i < 100; i++) if (i !== 3) place(r, id(i), i * 2); // d003 sent nothing in this window
-  const f = r.flush(1100);
+  const f = flushS(r, 1100);
   const got = rowsTo(f.out, id(0));
   assert.ok(!got.includes(id(3))); assert.ok(!got.includes(id(41))); assert.equal(got.length, 40);
   assert.deepEqual(oTo(f.out, id(0)), [], 'd003 is still in the set: it is not put away');
@@ -98,27 +103,27 @@ test('near: people in a live race together always get each other\'s rows, howeve
   const r = crowd(100);
   assert.equal(r.onMessage(id(0), JSON.stringify({ t: 'race.open', track: 'realfi-v1' }), 0).out.length > 0, true);
   r.onMessage(id(99), JSON.stringify({ t: 'race.join' }), 10);
-  const f = r.flush(1000);
+  const f = flushS(r, 1000);
   assert.ok(rowsTo(f.out, id(0)).includes(id(99)), 'd099 is 198 m off, rank 99, and in the race');
   assert.ok(rowsTo(f.out, id(99)).includes(id(0)));
   assert.ok(!oTo(f.out, id(0)).includes(id(99)));
   assert.ok(!rowsTo(f.out, id(1)).includes(id(99)), 'not in the race: the usual nearest');
   // a far race mate that sent nothing this flush is not named in o (the page would put its car away)
   for (let i = 0; i < 99; i++) place(r, id(i), i * 2);
-  const q = r.flush(1100);
+  const q = flushS(r, 1100);
   assert.ok(!oTo(q.out, id(0)).includes(id(99)) && !rowsTo(q.out, id(0)).includes(id(99)));
   // through the countdown and the run too
   r.timers(RACE_JOIN_MS); r.timers(RACE_JOIN_MS + 5000);
   assert.equal(r.race.state, 'running');
   for (let i = 0; i < 100; i++) place(r, id(i), i * 2);
-  assert.ok(rowsTo(r.flush(RACE_JOIN_MS + 5100).out, id(0)).includes(id(99)));
+  assert.ok(rowsTo(flushS(r, RACE_JOIN_MS + 5100).out, id(0)).includes(id(99)));
 });
 
 test('near: each zone is counted on its own; a small zone beside a crowded one is unfiltered', () => {
   const r = crowd(70);
   for (let i = 0; i < 5; i++) hi(r, 'L' + i, 0, { zone: 'realfi-v1' });
   for (let i = 0; i < 5; i++) place(r, 'L' + i, 500 + i * 30);
-  const f = r.flush(1000);
+  const f = flushS(r, 1000);
   const lag = f.out.filter(([to]) => to.startsWith('L'));
   assert.equal(lag.length, 5); assert.ok(lag.every(([, m]) => m.p.length === 5 && !m.o && !m[WIRE]));
   assert.equal(rowsTo(f.out, id(0)).length, 41);
@@ -127,8 +132,8 @@ test('near: each zone is counted on its own; a small zone beside a crowded one i
 test('near: crowd mode starts above 60 movers and ends below 55, so a crowd hovering at 60 does not flip every flush (M3)', () => {
   const r = crowd(61);
   const shared = f => f.out.every(([, m]) => m === f.out[0][1]);
-  const again = (n, now) => { for (let i = 0; i < n; i++) place(r, id(i), i * 2); return r.flush(now); };
-  assert.equal(shared(r.flush(1000)), false, '61: filtered');
+  const again = (n, now) => { for (let i = 0; i < n; i++) place(r, id(i), i * 2); return flushS(r, now); };
+  assert.equal(shared(flushS(r, 1000)), false, '61: filtered');
   r.close(id(60), 1050);
   let f = again(60, 1100);
   assert.equal(shared(f), false, '60 after a crowd: still filtered'); assert.equal(rowsTo(f.out, id(0)).length, 41); assert.deepEqual(oTo(f.out, id(0)), []);
@@ -148,7 +153,7 @@ test('near: crowd mode starts above 60 movers and ends below 55, so a crowd hove
 test('near: a page that did not say near (every page before this deploy) gets the full shared snapshot in a crowd (M1)', () => {
   const r = crowd(80);
   hi(r, 'old', 0, { near: undefined }); place(r, 'old', 0);
-  const f = r.flush(1000);
+  const f = flushS(r, 1000);
   const old = f.out.filter(([to]) => to === 'old');
   assert.equal(old.length, 1); assert.equal(old[0][1].p.length, 81); assert.ok(!('o' in old[0][1]) && old[0][1][WIRE] === undefined);
   assert.equal(rowsTo(f.out, id(0)).length, 41, 'a new page beside it is cut');
@@ -161,9 +166,9 @@ test('near: a page that did not say near (every page before this deploy) gets th
 
 test('near: the kept extras are capped at 48 by rank, even when many movers tie at the keep distance (M4)', () => {
   const r = crowd(100);
-  r.flush(1000); // d000's set: d001..d040
+  flushS(r, 1000); // d000's set: d001..d040
   for (let i = 0; i < 100; i++) place(r, id(i), i >= 11 && i <= 40 ? 100 : i * 2); // 30 members and d050 tie at 100 m
-  const f = r.flush(1100);
+  const f = flushS(r, 1100);
   const got = rowsTo(f.out, id(0)).filter(x => x !== id(0));
   assert.ok(got.length <= WORLD_NEAR_KEEP, `${got.length} rows`);
   for (let i = 1; i <= 10; i++) assert.ok(got.includes(id(i)), 'the nearest stay');
@@ -171,22 +176,22 @@ test('near: the kept extras are capped at 48 by rank, even when many movers tie 
 
 test('near: the first cut after a wake-up names every mover outside the set; a leaver is never named; a far race mate is named once it leaves the race', () => {
   const r = crowd(100);
-  r.flush(1000);
+  flushS(r, 1000);
   const r2 = new Room({ max: 1000 }); r2.restore([...r.players.keys()].map(k => r.attachment(k)));
   for (let i = 0; i < 100; i++) place(r2, id(i), i * 2);
   assert.deepEqual(oTo(r2.flush(2000).out, id(0)).sort(), Array.from({ length: 59 }, (_, i) => id(41 + i)));
   // a leaver from the set is told by leave, not o
   r.close(id(5), 1050);
   for (let i = 0; i < 100; i++) if (i !== 5) place(r, id(i), i * 2);
-  assert.ok(!oTo(r.flush(1100).out, id(0)).includes(id(5)));
+  assert.ok(!oTo(flushS(r, 1100).out, id(0)).includes(id(5)));
   // a race mate 198 m off: in the set while the race is on, named once it leaves the grid
   r.onMessage(id(0), JSON.stringify({ t: 'race.open', track: 'realfi-v1' }), 1200);
   r.onMessage(id(99), JSON.stringify({ t: 'race.join' }), 1210);
   for (let i = 0; i < 100; i++) if (i !== 5) place(r, id(i), i * 2);
-  assert.ok(rowsTo(r.flush(1300).out, id(0)).includes(id(99)));
+  assert.ok(rowsTo(flushS(r, 1300).out, id(0)).includes(id(99)));
   r.onMessage(id(99), JSON.stringify({ t: 'race.leave' }), 1400);
   for (let i = 0; i < 100; i++) if (i !== 5) place(r, id(i), i * 2);
-  assert.deepEqual(oTo(r.flush(1500).out, id(0)), [id(99)]);
+  assert.deepEqual(oTo(flushS(r, 1500).out, id(0)), [id(99)]);
 });
 
 // flush() as it was at f14648e, before interest filtering: what every page got (plus, since 13 Nov, the level slot and the age)
@@ -220,7 +225,7 @@ test('near: at 60 movers or fewer, and for every page that did not say near, the
         r.dirty.add(id(i));
       }
       const want = oldFlush(r, 1000 + k * 100).map(([to, m]) => [to, JSON.stringify(m)]);
-      const got = r.flush(1000 + k * 100).out.map(([to, m]) => [to, wireOf(m)]);
+      const got = flushS(r, 1000 + k * 100).out.map(([to, m]) => [to, wireOf(m)]);
       assert.deepEqual(got, want, `n ${n}, near share ${nearShare}, flush ${k}`);
     }
   }
@@ -228,9 +233,9 @@ test('near: at 60 movers or fewer, and for every page that did not say near, the
 
 test('near: the bytes a recipient gets at 250 movers fall from every row to about 41', () => {
   const r = crowd(250);
-  r.flush(1000);
+  flushS(r, 1000);
   for (let i = 0; i < 250; i++) place(r, id(i), (i * 2) % 600);
-  const f = r.flush(1100);
+  const f = flushS(r, 1100);
   const per = f.out.map(([, m]) => wireOf(m).length);
   assert.ok(Math.max(...per) < 2000, `max ${Math.max(...per)} bytes`);
 });
