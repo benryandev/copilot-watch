@@ -15,11 +15,13 @@
 // The load room is closed by default: open it first with POST /load-open (admin). Throughout a run one plain socket on the
 // main room pings every second; the run stops when its ping p95 passes 250 ms or it is refused or closed (--no-main-watch:
 // local runs only). A remote run will not start while the main room holds more than 3 people unless --busy-ok.
+// --observer keeps one more socket in the load room across every step and gap, as the owner's tab would be, and reports
+// each time it is closed, with the code, the reason and the phase of the run.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { socketUrl, hostAllowed, abortWhy, mainUrl, presenceUrl, startRefusal, mainWatchRefusal } from './world-load-lib.mjs';
+import { socketUrl, hostAllowed, abortWhy, mainUrl, presenceUrl, startRefusal, mainWatchRefusal, observerReport } from './world-load-lib.mjs';
 import { randomBytes } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
@@ -45,7 +47,8 @@ const A = {
   remoteOk: flag('remote-ok'),
   noCpu: flag('no-cpu'),
   noMainWatch: flag('no-main-watch'), // local runs only: no plain socket on the main room
-  busyOk: flag('busy-ok'), // start a remote run although the main room holds more than 3
+  busyOk: flag('busy-ok'),
+  observer: flag('observer'), // one more socket in the load room for the whole run, steps and gaps, that reports any close // start a remote run although the main room holds more than 3
 };
 const STEPS = (A.steps ? A.steps.split(',').map(Number) : [A.drivers]).filter(n => Number.isInteger(n) && n > 0);
 if (!STEPS.length || STEPS.some(n => n > 1000)) { console.error('drivers: 1 to 1000'); process.exit(2); }
@@ -189,6 +192,29 @@ function mainWatch() {
   return w;
 }
 let WATCH = null;
+
+// ---------- the observer: a socket in the load room across steps and gaps, like the owner's tab; any close is reported ----------
+let PHASE = 'the start';
+function observer() {
+  const o = { joined: false, closes: [], stopping: false, ws: null, timer: null };
+  const open = () => {
+    const ws = new WebSocket(WS_URL, { headers: { origin: A.origin, 'user-agent': 'world-load observer', 'x-load-ip': 'observer' } });
+    o.ws = ws;
+    ws.addEventListener('open', () => { ws.send(JSON.stringify({ t: 'hi', v: 1, name: 'Observer', zone: A.zone, raceTracks: true, near: true })); });
+    ws.addEventListener('message', ev => { try { if (JSON.parse(String(ev.data)).t === 'ok') o.joined = true; } catch { /* not json */ } });
+    ws.addEventListener('close', ev => {
+      if (o.stopping) return;
+      o.closes.push({ code: ev.code, reason: ev.reason || '', when: PHASE });
+      console.log(`  OBSERVER CLOSED ${ev.code} ${ev.reason || ''} at ${PHASE}; reopening`);
+      setTimeout(() => { if (!o.stopping) open(); }, 1000);
+    });
+    ws.addEventListener('error', () => {});
+  };
+  open();
+  o.timer = setInterval(() => { try { if (o.ws?.readyState === 1) o.ws.send(JSON.stringify({ t: 'ping', echo: performance.now() })); } catch { /* closing */ } }, 1000);
+  o.stop = () => { o.stopping = true; clearInterval(o.timer); try { o.ws?.close(1000, 'done'); } catch { /* gone */ } };
+  return o;
+}
 async function presence() {
   try { const r = await fetch(presenceUrl(A.url), { headers: { origin: A.origin } }); return (await r.json()).online ?? null; } catch { return null; }
 }
@@ -206,13 +232,16 @@ async function step(n) {
   const drivers = Array.from({ length: n }, (_, i) => makeDriver(i, n, run));
   const live = () => drivers.filter(d => d.ws?.readyState === 1).length;
   const liveTimer = setInterval(() => { run.bucket().live = live(); }, 1000);
+  PHASE = `the ramp of the ${n}-driver step`;
   for (let i = 0; i < n; i++) { drivers[i].start(); await sleep((A.ramp * 1000) / n); }
+  PHASE = `the steady ${n}-driver step`;
   const steadyAt = performance.now(), steady0 = { msgs: run.recvMsgs, bytes: run.recvBytes, sent: run.sentMsgs }, cpuSteady0 = A.noCpu ? null : workerdCpuSeconds();
   for (let s = 0; s < A.duration; s++) { await sleep(1000); if (WATCH?.bad(t0)) break; } // the main room suffering ends the step at once
   const steadyS = (performance.now() - steadyAt) / 1000, liveEnd = live();
   const steady = { msgs: run.recvMsgs - steady0.msgs, bytes: run.recvBytes - steady0.bytes, sent: run.sentMsgs - steady0.sent };
   const cpu1 = A.noCpu ? null : workerdCpuSeconds();
   run.stopping = true;
+  PHASE = `the end of the ${n}-driver step (all its sockets leaving)`;
   drivers.forEach(d => d.stop());
   clearInterval(liveTimer); if (cpuTimer) clearInterval(cpuTimer);
   for (let k = 0; k < 50 && run.refusedPending > 0; k++) await sleep(100);
@@ -258,12 +287,14 @@ async function main() {
   const busy = startRefusal({ online: mainBefore, remote, busyOk: A.busyOk });
   if (busy) { console.error(busy); process.exit(2); }
   console.log(`main room /presence before: ${mainBefore}`);
+  const OBS = A.observer && LOAD_ROOM ? observer() : null;
+  if (OBS) await sleep(1500);
   if (LOAD_ROOM && !A.noMainWatch) { WATCH = mainWatch(); await sleep(1500); if (WATCH.refused) { console.error('the main room refused the watch socket; not starting'); process.exit(2); } }
   console.log(`world-load: ${A.url}${LOAD_ROOM ? ' (key from LOAD_KEY)' : ''}, steps ${STEPS.join(', ')}, ramp ${A.ramp} s, steady ${A.duration} s, poses every ${A.sendMs} ms, pings every ${A.pingMs} ms, ${LOAD_ROOM ? 'x-load-ip on' : 'the main room: one address for all'}; lap ${LINE.len} m modelled ${LINE.lapS} s`);
   const results = [];
   let stopped = null;
   for (let k = 0; k < STEPS.length; k++) {
-    if (k) await sleep(A.gap * 1000);
+    if (k) { PHASE = `the gap after the ${STEPS[k - 1]}-driver step`; await sleep(A.gap * 1000); }
     const r = await step(STEPS[k]);
     results.push(r);
     console.log(`\n${r.drivers} drivers: joined ${r.joined}, live at end ${r.liveAtEnd}, refused ${r.refused} ${JSON.stringify(r.refusedBy)}, server closed ${JSON.stringify(r.serverClosed)}`);
@@ -273,13 +304,17 @@ async function main() {
     const why = abortWhy(r);
     if (why) { stopped = { afterStep: r.drivers, why }; console.log(`\nSTOPPED after the ${r.drivers}-driver step: ${why}`); break; }
   }
+  PHASE = 'the end of the run';
+  await sleep(2000); // the last step's leave settles while the observer still listens
   WATCH?.stop();
+  let observerResult = null;
+  if (OBS) { OBS.stop(); observerResult = { joined: OBS.joined, closes: OBS.closes }; console.log('\n' + observerReport(observerResult)); }
   const mainAfter = await presence();
   console.log(`\nmain room /presence before ${mainBefore}, after ${mainAfter}`);
   console.log('\n| drivers | joined | refused | server closed | rtt p50/p95/p99/max ms | relay p50/p95 ms | main ping p50/p95 ms | msg/s per client | KB/s per client | rows per snapshot | room in/out msg/s | workerd cores |');
   console.log('|---|---|---|---|---|---|---|---|---|---|---|---|');
   for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.main ? `${r.main.pingMs.p50}/${r.main.pingMs.p95}` : '-'} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.rowsPerSnapshot} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
-  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, mainPresence: { before: mainBefore, after: mainAfter }, stopped, results };
+  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, mainPresence: { before: mainBefore, after: mainAfter }, observer: observerResult, stopped, results };
   if (A.out) { writeFileSync(A.out, JSON.stringify(report, null, 2)); console.log(`\nwritten ${A.out}`); }
   if (stopped) process.exitCode = 3;
 }

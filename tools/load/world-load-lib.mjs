@@ -58,3 +58,10 @@ export function abortWhy(r) {
   if (closes.length) why.push(`the server closed sockets: ${closes.map(([k, n]) => `${k} ×${n}`).join(', ')}`);
   return why.length ? why.join('; ') : null;
 }
+
+/** The observer's line for the report: never closed, or each close with its code, reason and when. */
+export function observerReport({ joined, closes }) {
+  if (!joined) return 'observer: never got its ok';
+  if (!closes.length) return 'observer: in the load room for the whole run, never closed';
+  return `observer: CLOSED ${closes.length} time${closes.length > 1 ? 's' : ''}: ${closes.map(c => `${`${c.code} ${c.reason || ''}`.trim()} at ${c.when}`).join('; ')}`;
+}

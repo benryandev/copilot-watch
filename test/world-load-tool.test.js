@@ -57,3 +57,12 @@ test('a remote run starts only while the main room holds 3 or fewer, unless --bu
   assert.equal(startRefusal({ online: 40, remote: false, busyOk: false }), null, 'local: no real visitors');
   assert.match(startRefusal({ online: null, remote: true, busyOk: false }), /could not read/);
 });
+
+test('--observer: one socket in the load room for the whole run; the report says whether it was ever closed, with code, reason and when', async () => {
+  const { observerReport } = await import('../tools/load/world-load-lib.mjs');
+  assert.equal(observerReport({ joined: true, closes: [] }), 'observer: in the load room for the whole run, never closed');
+  assert.equal(observerReport({ joined: false, closes: [] }), 'observer: never got its ok');
+  assert.equal(observerReport({ joined: true, closes: [{ code: 1001, reason: 'closed', when: 'the end of the 200-driver step' }] }),
+    'observer: CLOSED 1 time: 1001 closed at the end of the 200-driver step');
+  assert.match(observerReport({ joined: true, closes: [{ code: 1006, reason: '', when: 'the gap after 100' }, { code: 1001, reason: 'closed', when: 'step 150' }] }), /CLOSED 2 times: 1006 at the gap after 100; 1001 closed at step 150/);
+});
