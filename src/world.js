@@ -261,17 +261,19 @@ export class Room {
     }
   }
 
-  /** A player joined: pages from before hear the single join now; batch pages in the next roster; the count is due. */
+  /** A player joined: pages from before hear the single join now; batch pages in the next roster, built then from the player as it
+   * is (so a rename meanwhile is not lost, review RF-M1); the count is due. */
   announceJoin(p) {
     const view = { id: p.id, name: p.name, colour: p.colour, zone: p.zone, ...carOf(p) };
-    this.churn.join.push(view); this.countDirty = true;
+    this.churn.join.push(p.id); this.countDirty = true;
     return this.joined().filter((o) => o.id !== p.id && !o.batch).map((o) => msg(o.id, { t: 'join', ...view }));
   }
-  /** A player left: pages from before hear the single leave now; batch pages in the next roster (or never, if its join had not
-   * gone out yet); the count is due. */
+  /** A player left: pages from before hear the single leave now; batch pages in the next roster. Its pending join, if any, is
+   * dropped, but the leave is always sent: a page that joined meanwhile had it in its ok (review RF-I1). The count is due. */
   announceLeave(id) {
-    const k = this.churn.join.findIndex((v) => v.id === id);
-    if (k >= 0) this.churn.join.splice(k, 1); else this.churn.leave.push(id);
+    const k = this.churn.join.indexOf(id);
+    if (k >= 0) this.churn.join.splice(k, 1);
+    this.churn.leave.push(id);
     this.countDirty = true;
     return this.joined().filter((o) => !o.batch).map((o) => msg(o.id, { t: 'leave', id }));
   }
@@ -282,17 +284,32 @@ export class Room {
     if (this.countDirty) { const c = Math.max(0, WORLD_COUNT_MS - (now - this.countAt)); w = w === null ? c : Math.min(w, c); }
     return w;
   }
-  /** The roster frame and the count due at `now`, to send before any snapshot. */
-  churnOut(now) {
+  /** The roster frames due now: one shared frame for every batch page, and for a page that is itself among the joiners a copy
+   * without its own id (review RF-I2: it was told it had just arrived). Clears the pending joins and leaves. */
+  rosterOut() {
     const out = [];
-    if (this.churn.join.length || this.churn.leave.length) {
-      const m = { t: 'roster', ...(this.churn.join.length ? { join: this.churn.join } : {}), ...(this.churn.leave.length ? { leave: this.churn.leave } : {}) };
-      for (const o of this.players.values()) if (o.joined && o.batch) out.push(msg(o.id, m));
-      this.churn = { join: [], leave: [] };
+    if (!this.churn.join.length && !this.churn.leave.length) return out;
+    const views = this.churn.join.map((id) => this.players.get(id)).filter((p) => p?.joined).map((p) => ({ id: p.id, name: p.name, colour: p.colour, zone: p.zone, ...carOf(p) }));
+    const leave = this.churn.leave;
+    const frame = (join) => (join.length || leave.length ? { t: 'roster', ...(join.length ? { join } : {}), ...(leave.length ? { leave } : {}) } : null);
+    const shared = frame(views), joiners = new Set(views.map((v) => v.id));
+    for (const o of this.players.values()) {
+      if (!o.joined || !o.batch) continue;
+      const m = joiners.has(o.id) ? frame(views.filter((v) => v.id !== o.id)) : shared;
+      if (m) out.push(msg(o.id, m));
     }
+    this.churn = { join: [], leave: [] };
+    return out;
+  }
+  /** The roster frames and the count due at `now`, to send before any snapshot. */
+  churnOut(now) {
+    const out = this.rosterOut();
     if (this.countDirty && now - this.countAt >= WORLD_COUNT_MS) { const n = this.count(); for (const o of this.players.values()) if (o.joined) out.push(msg(o.id, n)); this.countDirty = false; this.countAt = now; }
     return out;
   }
+  /** Race frames go out at once; any roster change still pending goes just before them, so a page never reads a race frame naming
+   * a racer it has not heard join (review RF-M2). */
+  withRoster(out) { return out.some(([, m]) => typeof m.t === 'string' && m.t.startsWith('race.')) ? [...this.rosterOut(), ...out] : out; }
 
   broadcast(m, except = null) { return this.joined().filter(p => p.id !== except).map(p => msg(p.id, m)); }
   /** The same, to one zone only. */
@@ -392,13 +409,14 @@ export class Room {
     if (m.t === 'race.open' || m.t === 'race.join' || m.t === 'race.leave') {
       p.bad = 0;
       if (over(p.races, RACE_MSG_MAX_HZ)) return flooded(); // each one fans out to the whole room
-      return m.t === 'race.open' ? this.openRace(id, now, m.track) : m.t === 'race.join' ? this.joinRace(id, now) : this.leaveRace(id, now);
+      const res = m.t === 'race.open' ? this.openRace(id, now, m.track) : m.t === 'race.join' ? this.joinRace(id, now) : this.leaveRace(id, now);
+      return { ...res, out: this.withRoster(res.out) };
     }
     if (m.t === 'race.cp' || m.t === 'race.fin') {
       const res = m.t === 'race.cp' ? this.checkpoint(id, m.i, now) : this.finish(id, m.ms, now);
       if (res === 'bad') return bad();
       p.bad = 0;
-      return res;
+      return { ...res, out: this.withRoster(res.out) };
     }
     return bad();
   }
@@ -496,7 +514,7 @@ export class Room {
       else if (r.state === 'running') out.push(...this.endRace(now));
       else this.race = null;
     }
-    return { out, raceChanged };
+    return { out: this.withRoster(out), raceChanged };
   }
   endRace(now) {
     const r = this.race;
@@ -633,7 +651,8 @@ export class Room {
     this.players.delete(id);
     this.dirty.delete(id);
     if (!p.joined) return { out: [] };
-    return { out: [...race.out.filter(([to]) => to !== id), ...this.announceLeave(id)], raceChanged: !!race.raceChanged };
+    const leaving = this.announceLeave(id); // queued first, so a race frame below goes out after the roster that drops the leaver
+    return { out: [...this.withRoster(race.out.filter(([to]) => to !== id)), ...leaving], raceChanged: !!race.raceChanged };
   }
 
   /** Drop sockets nothing has been heard from for WORLD_IDLE_MS: browsers killed without a close frame. The shell closes them. */

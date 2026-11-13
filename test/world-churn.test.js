@@ -23,7 +23,7 @@ test('a join reaches batch pages in the next flush as one roster frame; a page f
   const roster = f.out.find(([to, m]) => to === 'a' && m.t === 'roster')[1];
   assert.deepEqual(roster.join.map((p) => p.id), ['c']); assert.equal(roster.leave, undefined);
   assert.equal(f.out.filter(([, m]) => m.t === 'roster')[0][1], roster, 'one shared object: serialised once');
-  assert.deepEqual(f.out.filter(([, m]) => m.t === 'roster').map(([to]) => to).sort(), ['a', 'b', 'c'], 'batch pages only (the joiner ignores its own id)');
+  assert.deepEqual(f.out.filter(([, m]) => m.t === 'roster').map(([to]) => to).sort(), ['a', 'b'], 'batch pages only, and not the joiner itself (review RF-I2)');
   assert.deepEqual(f.out.filter(([, m]) => m.t === 'n').map(([to]) => to).sort(), ['a', 'b', 'c', 'old']);
 });
 
@@ -59,14 +59,97 @@ test('the count goes out at most once a second while it changes, and once more w
   assert.ok(at.at(-1)[0] <= 7000, 'and it went out within a second of the last change');
 });
 
-test('a car that joins and leaves before the next flush is never announced to batch pages; a leaver queued is named once', () => {
+// Review RF-I1: the leave of a car whose join was still pending is always sent, since a page that joined in between had it in its ok
+test('a car that joins and leaves before the next flush: its join is never announced to batch pages, its leave always is', () => {
   const r = new Room();
   hi(r, 'a', 0); r.flush(100);
-  hi(r, 'x', 1000); r.close('x', 1020); hi(r, 'y', 1030); r.close('a2', 1040);
+  hi(r, 'x', 1000); r.close('x', 1020); hi(r, 'y', 1030);
   const roster = r.flush(1100).out.find(([to, m]) => to === 'a' && m.t === 'roster')[1];
-  assert.deepEqual(roster.join.map((p) => p.id), ['y']); assert.equal(roster.leave, undefined);
+  assert.deepEqual(roster.join.map((p) => p.id), ['y']); assert.deepEqual(roster.leave, ['x']);
   r.close('y', 1200);
   assert.deepEqual(r.flush(1300).out.find(([to, m]) => to === 'a' && m.t === 'roster')[1], { t: 'roster', leave: ['y'] });
+});
+
+test('review RF-I1: X joins, J joins and gets X in its ok, X closes: J hears X leave', () => {
+  const r = new Room();
+  hi(r, 'a', 0); r.flush(100);
+  hi(r, 'x', 1000);
+  const ok = hi(r, 'j', 1020).out.find(([to, m]) => to === 'j' && m.t === 'ok')[1];
+  assert.ok(ok.peers.some((p) => p.id === 'x'));
+  r.close('x', 1050);
+  const toJ = r.flush(1100).out.filter(([to, m]) => to === 'j' && m.t === 'roster').map(([, m]) => m);
+  assert.ok(toJ.some((m) => (m.leave || []).includes('x')), JSON.stringify(toJ));
+});
+
+test('review RF-I2: a joiner is not named in its own roster frame; the others hear it', () => {
+  const r = new Room();
+  hi(r, 'a', 0); r.flush(100);
+  hi(r, 'z', 1000);
+  const f = r.flush(1100).out;
+  assert.equal(f.find(([to, m]) => to === 'z' && m.t === 'roster'), undefined, 'z alone in the batch: no roster frame to z');
+  assert.deepEqual(f.find(([to, m]) => to === 'a' && m.t === 'roster')[1].join.map((p) => p.id), ['z']);
+  hi(r, 'p', 2000); hi(r, 'q', 2010);
+  const g = r.flush(2100).out;
+  assert.deepEqual(g.find(([to, m]) => to === 'p' && m.t === 'roster')[1].join.map((v) => v.id), ['q']);
+  assert.deepEqual(g.find(([to, m]) => to === 'q' && m.t === 'roster')[1].join.map((v) => v.id), ['p']);
+});
+
+test('review RF-M1: a rename before the join goes out reaches batch pages in the roster view', () => {
+  const r = new Room();
+  hi(r, 'a', 0); r.flush(100);
+  hi(r, 'x', 1000, { name: 'Old' });
+  r.onMessage('x', JSON.stringify({ t: 'name', name: 'Newer' }), 1050);
+  const roster = r.flush(1100).out.find(([to, m]) => to === 'a' && m.t === 'roster')[1];
+  assert.equal(roster.join[0].name, 'Newer');
+});
+
+test('review RF-M2: a race frame never names a racer the page has not yet heard join', () => {
+  const r = new Room();
+  hi(r, 'a', 0); r.flush(100); r.flush(1200);
+  hi(r, 'x', 2000);
+  const out = r.onMessage('x', JSON.stringify({ t: 'race.open', track: 'realfi-v1' }), 2010).out;
+  const toA = out.filter(([to]) => to === 'a').map(([, m]) => m.t);
+  assert.ok(toA.includes('race.open'));
+  assert.ok(toA.indexOf('roster') >= 0 && toA.indexOf('roster') < toA.indexOf('race.open'), JSON.stringify(toA));
+});
+
+// A model page: what it believes is in the room, from the frames it gets (as peers.js: ok replaces; join, leave, roster, rename)
+function modelPages(r, ops, seed = 1) {
+  let s = seed; const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const pages = new Map(); // id → Map(peerId → name)
+  const apply = (out) => { for (const [to, m] of out) { const pg = pages.get(to); if (!pg) continue;
+    if (m.t === 'ok') { pg.clear(); for (const p of m.peers) pg.set(p.id, p.name); }
+    else if (m.t === 'join') pg.set(m.id, m.name);
+    else if (m.t === 'leave') pg.delete(m.id);
+    else if (m.t === 'rename') { if (pg.has(m.id)) pg.set(m.id, m.name); }
+    else if (m.t === 'roster') { for (const v of m.join || []) if (v.id !== to) pg.set(v.id, v.name); for (const id of m.leave || []) pg.delete(id); } } };
+  let t = 0, n = 0;
+  const live = () => [...r.players.values()].filter((p) => p.joined).map((p) => p.id);
+  for (let i = 0; i < ops; i++) {
+    t += Math.floor(rnd() * 60);
+    const k = rnd(), ids = live();
+    if (k < 0.35 || ids.length < 2) { const id = 'p' + n++, batch = rnd() < 0.8; const dev = rnd() < 0.15 && ids.length ? r.players.get(ids[Math.floor(rnd() * ids.length)]).device : (rnd() < 0.5 ? null : (n * 7919).toString(16).padStart(32, '0').slice(-32));
+      r.open(id, { ipKey: 'k' + id }, t); pages.set(id, new Map());
+      const res = r.onMessage(id, JSON.stringify({ t: 'hi', v: 1, name: 'N' + (n % 9), batch: batch || undefined, zone: rnd() < 0.2 ? 'realfi-v1' : 'hub', ...(dev ? { device: dev } : {}) }), t);
+      apply(res.out); for (const o of res.closeOthers || []) pages.delete(o.id); }
+    else if (k < 0.65) { const id = ids[Math.floor(rnd() * ids.length)]; apply(r.close(id, t).out); pages.delete(id); }
+    else if (k < 0.8) { const id = ids[Math.floor(rnd() * ids.length)]; apply(r.onMessage(id, JSON.stringify({ t: 'name', name: 'R' + Math.floor(rnd() * 9) }), t).out); }
+    else apply(r.flush(t).out);
+  }
+  for (let k = 0; k < 30; k++) { t += 100; apply(r.flush(t).out); } // settle
+  return { pages, live: live(), names: new Map(live().map((id) => [id, r.players.get(id).name])) };
+}
+
+test('property: random joins, leaves, renames, zones and same-device rejoins; after the room settles every page\'s roster is the room\'s', () => {
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
+    const r = new Room({ max: 1000 });
+    const { pages, live, names } = modelPages(r, 400, seed);
+    for (const id of live) {
+      const pg = pages.get(id); assert.ok(pg, `seed ${seed}: page ${id}`);
+      assert.deepEqual([...pg.keys()].sort(), live.filter((x) => x !== id).sort(), `seed ${seed}: ${id}'s roster`);
+      for (const [pid, name] of pg) assert.equal(name, names.get(pid), `seed ${seed}: ${id} sees ${pid} as ${name}`);
+    }
+  }
 });
 
 test('batch is kept in the attachment and rebuilt on a wake-up', () => {
