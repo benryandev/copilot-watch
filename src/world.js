@@ -85,6 +85,15 @@ export const LOAD_IP_HEADER = 'x-load-ip'; // the address a local load test name
 export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms
+// ── Interest filtering in a crowd (13 Nov 2026, the Enzo launch) ──
+// Up to WORLD_NEAR_FROM movers in a zone, everyone there gets every mover's row (the one snapshot, as always). Above it, each
+// recipient gets its own row, its WORLD_NEAR nearest movers (from its own last pose) and its race mates; a mover stays in its
+// set until it is beyond rank WORLD_NEAR_KEEP, so a car near the edge does not flicker in and out. The page draws at most 24
+// (site peers-math.js DRAW_CAP), so 40 leaves a margin. A mover that leaves a set is named once in the snapshot's `o`, and the
+// page puts that car away rather than leaving it frozen where it was last heard.
+export const WORLD_NEAR_FROM = 60;
+export const WORLD_NEAR = 40;
+export const WORLD_NEAR_KEEP = 48;
 export const WORLD_RENAME_SEC = 10;
 export const WORLD_BAD_MAX = 3; // bad frames in a row before the socket is closed
 export const WORLD_JUMP_MS = 1000; // one teleport flag per second
@@ -143,6 +152,21 @@ export const COLOURS = ['#22d3ee', '#facc15', '#ec4899', '#3b82f6', '#f97316', '
 const msg = (to, m) => [to, m];
 /** A message may carry its JSON already built under WIRE (a snapshot built from per-row strings); the shell sends that. */
 export const WIRE = Symbol('wire');
+/** The k-th smallest value of `a` (1-based; k <= a.length), by quickselect. Reorders `a`. */
+export function kth(a, k) {
+  let lo = 0, hi = a.length - 1; const want = k - 1;
+  while (lo < hi) {
+    const pivot = a[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (a[i] < pivot) i++;
+      while (a[j] > pivot) j--;
+      if (i <= j) { const t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+    }
+    if (want <= j) hi = j; else if (want >= i) lo = i; else return a[want];
+  }
+  return a[want];
+}
 /** The text sent for message `m`: its prebuilt JSON, else JSON.stringify. The shell calls it once per distinct message. */
 export const wireOf = m => m[WIRE] ?? JSON.stringify(m);
 
@@ -444,7 +468,8 @@ export class Room {
   }
 
   /** Send the held snapshots (movers since the last one): one per zone that has movers, to that zone's players only.
-   * The movers are grouped by zone in one pass over `dirty`; nothing per zone is kept between flushes. */
+   * The movers are grouped by zone in one pass over `dirty`; nothing per zone is kept between flushes. In a zone with more
+   * than WORLD_NEAR_FROM movers (players with a pose) each recipient gets its own cut instead (nearSnap). */
   flush(now) {
     if (!this.dirty.size) return { out: [] };
     const snaps = new Map(); // zone → { t: 's', now, p }
@@ -458,9 +483,60 @@ export class Room {
     }
     this.dirty.clear();
     this.lastSnap = now;
+    const movers = new Map(); // zone → players with a pose, in the room's order
+    for (const o of this.players.values()) if (o.joined && o.pose && snaps.has(o.zone)) { const l = movers.get(o.zone); if (l) l.push(o); else movers.set(o.zone, [o]); }
+    const crowd = new Map(); // zone → { rows: id → [row, its JSON] } for a zone over the threshold
+    for (const [z, l] of movers) if (l.length > WORLD_NEAR_FROM) crowd.set(z, { rows: new Map(snaps.get(z).p.map(row => [row[0], [row, JSON.stringify(row)]])) });
     const out = [];
-    for (const o of this.players.values()) { const s = o.joined && snaps.get(o.zone); if (s) out.push(msg(o.id, s)); }
+    for (const o of this.players.values()) {
+      const s = o.joined && snaps.get(o.zone);
+      if (!s) continue;
+      const c = crowd.get(o.zone);
+      if (!c) { o.near = null; out.push(msg(o.id, s)); continue; }
+      const m = this.nearSnap(o, s, movers.get(o.zone), c.rows);
+      if (m) out.push(msg(o.id, m));
+    }
     return { out };
+  }
+
+  /** Recipient `o`'s cut of zone snapshot `s` in a crowd: its own row, the rows of its set (the WORLD_NEAR nearest movers, plus
+   * last flush's members still within WORLD_NEAR_KEEP, plus race mates), and in `o` the ids that left its set (on its first
+   * cut, every mover outside it). Null when it has nothing to hear. `rows` maps each mover this flush to [row, its JSON], built
+   * once per flush. Rows go own first, then the set in the room's order. */
+  nearSnap(o, s, movers, rows) {
+    const set = new Set(), prev = o.near;
+    if (!o.pose) { for (let i = 0; i < movers.length && set.size < WORLD_NEAR; i++) if (movers[i] !== o) set.add(movers[i].id); } // nowhere yet: the first 40
+    else {
+      const n = movers.length, d = this.nearBuf?.length >= 2 * n ? this.nearBuf : (this.nearBuf = new Float64Array(2 * n + 64));
+      const ox = o.pose.x, oz = o.pose.z;
+      for (let i = 0; i < n; i++) { const q = movers[i]; const dx = q.pose.x - ox, dz = q.pose.z - oz; d[i] = q === o ? Infinity : dx * dx + dz * dz; }
+      // The 48th and the 40th smallest: select the 48th in a copy (its first 48 are then the 48 smallest), the 40th among those
+      const c = d.subarray(n, 2 * n); c.set(d.subarray(0, n));
+      const others = n - 1;
+      const vKeep = others > WORLD_NEAR_KEEP ? kth(c, WORLD_NEAR_KEEP) : Infinity;
+      const vIn = others > WORLD_NEAR ? kth(others > WORLD_NEAR_KEEP ? c.subarray(0, WORLD_NEAR_KEEP) : c.subarray(0, n), WORLD_NEAR) : Infinity;
+      let less = 0; if (vIn !== Infinity) for (let i = 0; i < n; i++) if (d[i] < vIn) less++;
+      let ties = WORLD_NEAR - less; // equal to the 40th: the first ones in the room's order
+      for (let i = 0; i < n; i++) {
+        const di = d[i];
+        if (di > vKeep || movers[i] === o) continue;
+        if (di < vIn || (di === vIn && ties-- > 0) || (prev && prev.has(movers[i].id))) set.add(movers[i].id);
+      }
+    }
+    const r = this.race;
+    if (r && r.state !== 'done' && r.entrants.has(o.id)) for (const id of r.entrants.keys()) if (id !== o.id && this.players.get(id)?.zone === o.zone) set.add(id); // quiet this flush or not: never put away
+    const gone = [];
+    if (prev) { for (const id of prev) if (!set.has(id) && this.players.has(id)) gone.push(id); }
+    else for (const q of movers) if (q !== o && !set.has(q.id)) gone.push(q.id);
+    o.near = set;
+    const p = [], txt = [];
+    const own = rows.get(o.id);
+    if (own) { p.push(own[0]); txt.push(own[1]); }
+    for (const id of set) { const r = rows.get(id); if (r) { p.push(r[0]); txt.push(r[1]); } } // only those that moved this flush
+    if (!p.length && !gone.length) return null;
+    const m = gone.length ? { t: 's', now: s.now, p, o: gone } : { t: 's', now: s.now, p };
+    m[WIRE] = `{"t":"s","now":${JSON.stringify(s.now)},"p":[${txt.join(',')}]${gone.length ? `,"o":${JSON.stringify(gone)}` : ''}}`;
+    return m;
   }
 
   /** A socket went away. */
