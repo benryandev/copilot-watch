@@ -42,3 +42,12 @@ test('race messages still reach a page that hides others', () => {
   const open = r.onMessage('a', JSON.stringify({ t: 'race.open', track: 'realfi-v1' }), 10).out;
   assert.ok(open.some(([to, m]) => to === 'h' && m.t === 'race.open'));
 });
+
+test('H-1: three quick toggles leave the room on the last one (a rate-limited toggle still sets the state)', () => {
+  const r = new Room();
+  hi(r, 'h', 0);
+  for (const [t, show] of [[10, false], [20, true], [30, false]]) r.onMessage('h', JSON.stringify({ t: 'others', show }), t);
+  assert.equal(r.players.get('h').others, false);
+  r.onMessage('h', JSON.stringify({ t: 'others', show: true }), 40);
+  assert.equal(r.players.get('h').others, true);
+});

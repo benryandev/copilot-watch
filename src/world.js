@@ -445,10 +445,9 @@ export class Room {
     if (m.t === 'others') { // show or hide other drivers without reconnecting
       if (typeof m.show !== 'boolean') return bad();
       p.bad = 0;
-      if (over(p.views ||= [], 2)) return flooded();
       if (m.show && !p.others) p.nearSet = null; // shown again: its first cut names every car outside it, as on joining
-      p.others = m.show;
-      return { out: [] };
+      p.others = m.show; // the latest always wins (review H-1): a toggle over the rate still sets the state, it only counts toward a flood
+      return over(p.views ||= [], 2) ? flooded() : { out: [] };
     }
     if (m.t === 'emote') {
       if (!Number.isInteger(m.e) || m.e < 0 || m.e >= EMOTE_COUNT) return bad();
