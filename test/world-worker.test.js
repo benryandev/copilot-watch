@@ -334,3 +334,77 @@ test('Room honours its max (the load room passes LOAD_ROOM_MAX)', async () => {
   for (let i = 0; i < 3; i++) assert.equal(small.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
   assert.deepEqual(small.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
 });
+
+// ── After the Cloudflare run (13 Nov 2026): the owner was closed out of an open load room ──
+test('the load room gate: two messages on a freshly built object while the first KV read is still pending close nobody', async () => {
+  const ns = { idFromName: n => ({ name: n, equals: o => o?.name === n }) };
+  let release; const pending = new Promise(r => { release = r; });
+  const kv = memKV(); await kv.put('world:load:on', '1');
+  const slowKV = { ...kv, get: async k => (k === 'world:load:on' ? (await pending, kv.get(k)) : kv.get(k)) };
+  const w = new World(Object.assign(fakeCtx(), { id: ns.idFromName('load') }), { KV: slowKV, RACE_ADMIN_TOKEN: 'x', WORLD: ns });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  const m1 = w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'Owner' }));
+  const m2 = w.webSocketMessage(a, JSON.stringify({ t: 'ping', echo: 1 }));
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(a.closed, null, 'nobody is closed while the first read is in flight');
+  release(); await Promise.all([m1, m2]);
+  assert.equal(a.closed, null, 'the read said open');
+  assert.equal(w.room.online(), 1);
+});
+
+test('kvFlag: callers share one in-flight read; a read that throws or times out keeps the last answer; only a completed read changes it', async () => {
+  const { kvFlag } = await import('../src/world.js');
+  let reads = 0, mode = 'ok', value = '1', release = null;
+  const read = async () => { reads++; if (mode === 'throw') throw new Error('kv down'); if (mode === 'hang') await new Promise(r => { release = r; }); return value; };
+  const gate = kvFlag(read, { ttl: 10_000, timeoutMs: 20, initial: true });
+  const [x, y] = await Promise.all([gate(0), gate(1)]);
+  assert.deepEqual([x, y, reads], [true, true, 1], 'one read for both');
+  mode = 'throw';
+  assert.equal(await gate(10_000), true, 'a failed read keeps open'); assert.equal(reads, 2);
+  mode = 'hang';
+  assert.equal(await gate(20_000), true, 'a read slower than the timeout keeps the last answer');
+  assert.equal(await gate(20_001), true, 'and a caller while it hangs shares it, no second read'); assert.equal(reads, 3);
+  value = null; release();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(await gate(20_002), false, 'the hung read completed: the key is gone');
+  mode = 'ok'; value = '1';
+  assert.equal(await gate(30_002), true);
+  // a fresh object whose first read fails assumes the given initial answer (the gate: open; it only got sockets the worker let in)
+  const g2 = kvFlag(async () => { throw new Error('x'); }, { ttl: 10_000, timeoutMs: 20, initial: true });
+  assert.equal(await g2(0), true);
+});
+
+test('the kill switch is read as before: absent is not paused, present is paused, once per 30 s; a failed read keeps the last answer instead of throwing', async () => {
+  const { offChecker } = await import('../src/world.js');
+  let value = null, fail = false, reads = 0;
+  const paused = offChecker(async () => { reads++; if (fail) throw new Error('kv'); return value; });
+  assert.equal(await paused(0), false); value = '1';
+  assert.equal(await paused(29_999), false); assert.equal(await paused(30_000), true);
+  fail = true;
+  assert.equal(await paused(60_000), true, 'kept, and no exception out of the message handler');
+  assert.equal(reads, 3);
+});
+
+test('a socket whose close() throws (already closing) does not throw out of the message handler', async () => {
+  const w = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x' });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  a.close = () => { throw new TypeError('WebSocket already closed'); };
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  await w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'A' }));
+  for (let i = 0; i < 2; i++) await w.webSocketMessage(a, 'x');
+  await assert.doesNotReject(w.webSocketMessage(a, 'x'), 'the third bad frame closes it');
+  assert.equal(w.room.online(), 0); assert.equal(w.sockets.has('a'), false);
+});
+
+test('a socket whose serializeAttachment() throws (closing) does not throw out of the message handler; the hi still joins', async () => {
+  const w = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x' });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  a.serializeAttachment = () => { throw new TypeError('WebSocket is closed'); };
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  await assert.doesNotReject(w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'A' })));
+  assert.equal(w.room.online(), 1);
+});

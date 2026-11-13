@@ -7,14 +7,29 @@ export const WORLD_VERSION = '2026-11-13.1'; // bumped on deploy so /presence sh
 export const WORLD_OFF_KEY = 'world:off'; // any value under this KV key pauses new connections and closes live ones
 export const WORLD_OFF_TTL_MS = 30_000; // how long the room trusts its last read of the kill switch
 
-/** A cached read of the kill switch: `read()` resolves to the KV value (null when absent); re-read at most once per ttl. */
-export function offChecker(read, ttl = WORLD_OFF_TTL_MS) {
-  let at = -Infinity, off = false;
+/** A cached read of a KV flag: `read()` resolves to the KV value (null when absent); the result is whether it is present.
+ * Re-read at most once per `ttl`. Callers that arrive while a read is in flight share it (waiting at most `timeoutMs`), so no
+ * caller ever gets an answer older than the one being read. A read that throws, or is slower than `timeoutMs`, keeps the last
+ * known answer (`initial` before any read has completed); only a completed read changes it. (13 Nov 2026: before this a
+ * caller during the first read got a stale `false`, which for the load room's gate meant closed, and closed everyone.) */
+export function kvFlag(read, { ttl, timeoutMs = 2000, initial = false }) {
+  let at = -Infinity, value = initial, inflight = null;
   return async now => {
-    if (now - at >= ttl) { at = now; off = (await read()) != null; }
-    return off;
+    if (!inflight && now - at >= ttl) {
+      at = now;
+      inflight = (async () => { try { value = (await read()) != null; } catch { /* keep the last answer */ } finally { inflight = null; } })();
+    }
+    const job = inflight;
+    if (job) {
+      let timer;
+      await Promise.race([job, new Promise(r => { timer = setTimeout(r, timeoutMs); })]);
+      clearTimeout(timer);
+    }
+    return value;
   };
 }
+/** The kill switch: true while `world:off` exists; absent (and before the first read) is not paused. */
+export const offChecker = (read, ttl = WORLD_OFF_TTL_MS) => kvFlag(read, { ttl, initial: false });
 
 export const WORLD_RADIUS = 605; // m from the world centre (site world 575 m plus a 30 m margin; the Lagoon is inside it now): anything further is not a place a car can be
 export const WORLD_MAX_SPEED = 40; // m/s, above the car's top speed with a margin for a jump landing

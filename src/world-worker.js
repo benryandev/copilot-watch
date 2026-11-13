@@ -2,7 +2,7 @@
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
 // trading alerts. One Durable Object ("main") holds everyone connected (a second, "load", is for load tests only, see below);
 // src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, LOAD_ON_KEY, LOAD_ON_TTL_MS, offChecker, wireOf } from './world.js';
+import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, LOAD_ON_KEY, LOAD_ON_TTL_MS, offChecker, kvFlag, wireOf } from './world.js';
 import { RACE_ORIGINS, RACE_ADMIN_HEADER, hashHex } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
@@ -134,7 +134,9 @@ export class World {
     this.flushTimer = null;
     this.paused = offChecker(() => env.KV.get(WORLD_OFF_KEY)); // one KV read per 30 s, not one per pose
     this.load = isLoadRoom(ctx, env); // the load room: x-load-ip counts, and it holds LOAD_ROOM_MAX
-    this.gate = this.load ? offChecker(() => env.KV.get(LOAD_ON_KEY), LOAD_ON_TTL_MS) : null; // true while the gate key exists
+    // true while the gate key exists. Open until a completed read says otherwise: this object only ever got sockets the worker
+    // let through an open gate, and a stale or failed read must never close the room (the owner was closed out on 13 Nov)
+    this.gate = this.load ? kvFlag(() => env.KV.get(LOAD_ON_KEY), { ttl: LOAD_ON_TTL_MS, initial: true }) : null;
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const blocks = (await ctx.storage.get('blocks')) || {};
       let guests = {};
@@ -258,11 +260,11 @@ export class World {
     this.deliver(res.out);
     const a = this.room.attachment(id), cur = ws.deserializeAttachment();
     // Stored on first hi, on every rename, and every 30 s of messages (so the last-heard time survives hibernation)
-    if (a && (cur?.name !== a.name || a.heardAt - (cur?.heardAt ?? 0) > 30_000)) ws.serializeAttachment(a);
+    if (a && (cur?.name !== a.name || a.heardAt - (cur?.heardAt ?? 0) > 30_000)) { try { ws.serializeAttachment(a); } catch { /* closing */ } }
     if (res.flushIn) this.flushLater(res.flushIn);
     // The same device joined again: the room already dropped the older player and told its socket why; close it with a code the client can read
     for (const o of res.closeOthers ?? []) { try { this.sockets.get(o.id)?.close(4001, o.reason); } catch { /* gone */ } this.sockets.delete(o.id); }
-    if (res.close) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); ws.close(1008, res.close); if (c.raceChanged) await this.raceChanged(); }
+    if (res.close) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); try { ws.close(1008, res.close); } catch { /* already closing */ } if (c.raceChanged) await this.raceChanged(); }
     if (res.raceChanged) await this.raceChanged();
   }
 
