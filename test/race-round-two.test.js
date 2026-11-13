@@ -117,3 +117,38 @@ test('the room\'s lag comes from its own snapshot timer running late', () => {
   measure(r, 'a', 500, 25);
   assert.equal(r.raceAllowance('a', 1000), 50 + 350 + RACE_EL_MARGIN_MS);
 });
+
+// R2-3 (re-check): refuse only when both the plausible page time (if any) and the room's stamp plus the driver's allowance are
+// under the floor, so a refusal can never strand an honest driver whose room stamp read short
+test('R2-3: the reviewer\'s cheat (everything within 200 ms of Go) is still refused, with or without a page time', () => {
+  const { r, go, cps } = race(['cheat', 'b']);
+  for (let i = 1; i <= cps; i++) send(r, 'cheat', go + 100 + i, { t: 'race.cp', i });
+  send(r, 'cheat', go + 200, { t: 'race.fin', ms: 1 });
+  for (let i = 1; i <= cps; i++) send(r, 'cheat', go + 150 + i, { t: 'race.cp', i, el: RF.checkpoints[i - 1] * 100 }); // a page time over the floor, far from its stamp
+  assert.equal(r.race.entrants.get('cheat').cps.length, 0); assert.equal(r.race.entrants.get('cheat').fin, null);
+});
+
+test('R2-3: an honest driver whose room stamp reads up to 1.2 s short of the floor (the room\'s lag grew) is accepted', () => {
+  const { r, go } = race(['a', 'b']);
+  const floor1 = (RF.checkpoints[0] / RF.segMaxSpeed) * 1000;
+  send(r, 'a', go + Math.ceil(floor1) - 1150, { t: 'race.cp', i: 1 }); // no page time: the stamp plus the cap
+  assert.equal(r.race.entrants.get('a').cps.length, 1);
+  send(r, 'b', go + Math.ceil(floor1) - 1150, { t: 'race.cp', i: 1, el: Math.ceil(floor1) + 50 }); // page time 1.2 s past its stamp: not plausible
+  assert.equal(r.race.entrants.get('b').cps.length, 1, 'still counted, on the room\'s stamp');
+  send(r, 'b', go + RF.minMs - 1100, { t: 'race.fin', ms: 30_000 }); // a finish needs every checkpoint first
+  for (let i = 2; i <= 5; i++) send(r, 'b', go + 16_000 + i * 100, { t: 'race.cp', i });
+  send(r, 'b', go + RF.minMs - 1100, { t: 'race.fin', ms: 30_000 });
+  assert.ok(r.race.entrants.get('b').fin, 'the finish 1.1 s short of minMs on the room\'s stamp counts');
+  send(r, 'a', go + 400, { t: 'race.cp', i: 2 });
+  assert.equal(r.race.entrants.get('a').cps.length, 1, 'more than the allowance under its floor: refused');
+});
+
+test('R2-3: a refused gate blocks nothing; sent again later it counts, and the later gates follow', () => {
+  const { r, go } = race(['a', 'b']);
+  measure(r, 'a', go - 10_000, 25); // allowance 200
+  send(r, 'a', go + 3000, { t: 'race.cp', i: 1, el: 3000 }); // refused: page and stamp both well under 5.9 s
+  assert.equal(r.race.entrants.get('a').cps.length, 0);
+  send(r, 'a', go + 8000, { t: 'race.cp', i: 1, el: 7975 });
+  send(r, 'a', go + 11_000, { t: 'race.cp', i: 2, el: 10_975 });
+  assert.deepEqual(r.race.entrants.get('a').cps, [7975, 10_975]);
+});

@@ -383,7 +383,7 @@ test('race: checkpoints count only in order and only while running; a repeat or 
   const r = raceOf(2);
   assert.equal(cp(r, 'p0', 1, 5000).out.length, 0, 'before Go: ignored'); assert.equal(r.players.get('p0').bad, 0);
   r.timers(17_000); r.timers(20_000);
-  assert.equal(cp(r, 'p0', 1, 25_000).out.length, 0, 'under its floor from the grid (5.9 s on the Raceway): ignored');
+  assert.equal(cp(r, 'p0', 1, 24_000).out.length, 0, 'more than the 1.2 s cap under its floor from the grid (5.9 s on the Raceway): ignored');
   const a = cp(r, 'p0', 1, 26_000);
   const pos = to(a.out, 'p1').find(m => m.t === 'race.pos');
   assert.deepEqual(pos.order.find(o => o.id === 'p0'), { id: 'p0', name: 'P0', cp: 1, at: 6000, ms: null, fin: false, dnf: false, pos: 1 });

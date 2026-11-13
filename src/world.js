@@ -164,6 +164,11 @@ export const RACE_MEASURE_MS = 30_000;
 export function raceElOk(el, room, floor, after = -Infinity, early = RACE_EL_EARLY_MS) {
   return typeof el === 'number' && Number.isFinite(el) && el >= floor && el > after && el <= room + RACE_EL_LATE_MS && el >= room - early;
 }
+/** Whether a gate or finish is refused for its floor (re-check R2-3): only when there is no plausible page time and the room's
+ * stamp plus the driver's allowance (the cap for a page that sent no time) is under the floor too. */
+export function raceBelowFloor(page, el, room, floor, early) {
+  return !page && room + (typeof el === 'number' && Number.isFinite(el) ? early : RACE_EL_EARLY_MS) < floor;
+}
 /** The time to use: the page's `el` when plausible, else the room's stamp. */
 export function raceTime(el, room, floor, after = -Infinity, early = RACE_EL_EARLY_MS) {
   return raceElOk(el, room, floor, after, early) ? el : room;
@@ -594,10 +599,11 @@ export class Room {
     // the floor: the checkpoint's distance from the line at the track's segment speed ceiling, which no car exceeds; from the grid
     // a car also has to reach the line first, from a standstill, so an honest time is always above it
     const t = raceTrack(r.track), floor = (t.checkpoints[i - 1] / t.segMaxSpeed) * 1000;
-    const room = now - r.startsAt, page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, this.raceAllowance(id, now));
-    // review RT-I1: under the floor by either clock, the checkpoint is refused, as an out-of-order one is (the registry holds no
-    // gate positions, so the room cannot check where the car is)
-    if (room < floor) return { out: [] };
+    const room = now - r.startsAt, early = this.raceAllowance(id, now), page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, early);
+    // review RT-I1: a gate under the floor is refused, as an out-of-order one is (the registry holds no gate positions, so the room
+    // cannot check where the car is); refused only when no plausible page time clears it and neither does the room's stamp plus
+    // the driver's allowance (re-check R2-3: a stamp read short by the room's lag must not strand an honest driver)
+    if (raceBelowFloor(page, el, room, floor, early)) return { out: [] };
     e.cps.push(page ? el : room); (e.cpsRoom ||= []).push(room); e.page = (e.page ?? true) && page;
     return { out: this.raceCast({ t: 'race.pos', id: r.id, order: this.order() }), raceChanged: true };
   }
@@ -610,9 +616,9 @@ export class Room {
     if (r.state !== 'running' || e.fin || e.dnf || e.cps.length < this.raceCps(r)) return { out: [] };
     // the floor: the track's own lap floor (the board refuses a lap under it), and from the grid a race is that lap and more;
     // a finish under it by either clock is refused (review RT-I1)
-    const floor = raceTrack(r.track).minMs, room = now - r.startsAt;
-    if (room < floor) return { out: [] };
-    const page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, this.raceAllowance(id, now));
+    const floor = raceTrack(r.track).minMs, room = now - r.startsAt, early = this.raceAllowance(id, now);
+    const page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, early);
+    if (raceBelowFloor(page, el, room, floor, early)) return { out: [] };
     e.fin = { at: page ? el : room, room, ms: Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? Math.round(ms) : null };
     e.page = (e.page ?? true) && page;
     if (r.firstFinAt == null) r.firstFinAt = now;
