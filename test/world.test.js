@@ -81,7 +81,7 @@ test('room: poses are coalesced into 100 ms snapshots for everyone, movers only'
   const f = r.flush(100);
   assert.deepEqual(f.out.map(([id]) => id).sort(), ['a', 'b']);
   const s = f.out[0][1]; assert.equal(s.t, 's'); assert.equal(s.now, 100); assert.equal(s.p.length, 2);
-  assert.deepEqual(s.p.find(p => p[0] === 'a'), ['a', 5, 2, 0.5, 3, 0]);
+  assert.deepEqual(s.p.find(p => p[0] === 'a'), ['a', 5, 2, 0.5, 3, 0, 0, 40]); // level slot 0, waited 40 ms
   assert.equal(r.flush(200).out.length, 0);
 });
 
@@ -551,13 +551,13 @@ test('zones: snapshots go to the mover\'s zone only; movers in two zones make tw
   // a hub-only mover: the hub hears it, the lagoon hears nothing
   const first = pose(r, 'a', 0);
   assert.deepEqual(snaps(first.out).map(([id]) => id), ['a']);
-  assert.deepEqual(snaps(first.out)[0][1], { t: 's', now: 0, p: [['a', 1, 2, 0.5, 3, 0]] });
+  assert.deepEqual(snaps(first.out)[0][1], { t: 's', now: 0, p: [['a', 1, 2, 0.5, 3, 0, 0, 0]] });
   // a lagoon mover and a hub mover in the same window: one snapshot per zone, each with only its own movers
   assert.equal(pose(r, 'b', 50, { x: 7 }).flushIn, 50); assert.equal(pose(r, 'a', 60, { x: 5 }).flushIn, 40);
   const f = r.flush(100);
   assert.deepEqual(f.out.map(([id]) => id).sort(), ['a', 'b', 'c']);
-  assert.deepEqual(to(f.out, 'a'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0]] }]);
-  assert.deepEqual(to(f.out, 'b'), [{ t: 's', now: 100, p: [['b', 7, 2, 0.5, 3, 0]] }]);
+  assert.deepEqual(to(f.out, 'a'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0, 0, 40]] }]);
+  assert.deepEqual(to(f.out, 'b'), [{ t: 's', now: 100, p: [['b', 7, 2, 0.5, 3, 0, 0, 50]] }]);
   assert.deepEqual(to(f.out, 'c'), to(f.out, 'b'));
   assert.ok(f.out.every(([, m]) => m.t === 's'), 'no n on snapshots');
   assert.equal(r.dirty.size, 0); assert.equal(r.flush(200).out.length, 0);
@@ -576,8 +576,8 @@ test('zones: a retired track id is its own zone, so a cached v1 page never draws
   assert.deepEqual(snaps(pose(r, 'a', 0).out).map(([id]) => id), ['a']);
   assert.equal(pose(r, 'v', 50, { x: 7 }).flushIn, 50); assert.equal(pose(r, 'a', 60, { x: 5 }).flushIn, 40);
   const f = r.flush(100);
-  assert.deepEqual(to(f.out, 'a'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0]] }]);
-  assert.deepEqual(to(f.out, 'v'), [{ t: 's', now: 100, p: [['v', 7, 2, 0.5, 3, 0]] }]);
+  assert.deepEqual(to(f.out, 'a'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0, 0, 40]] }]);
+  assert.deepEqual(to(f.out, 'v'), [{ t: 's', now: 100, p: [['v', 7, 2, 0.5, 3, 0, 0, 50]] }]);
   assert.deepEqual(r.onMessage('v', JSON.stringify({ t: 'race.open' }), 1000).out, [['v', { t: 'err', error: 'race_zone', why: 'Live races run at the Raceway for now' }]]);
 });
 
@@ -714,13 +714,13 @@ test('car: the attachment keeps it through a wake-up; a junk stored car is dropp
 
 test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no l is relayed as before', () => {
   const r = room(); hi(r, 'a', 'A'); hi(r, 'b', 'B');
-  // on the deck: the row gains a seventh field, 1; an old page reads the first six and never sees it
-  assert.deepEqual(to(pose(r, 'a', 0, { l: 1 }).out, 'b'), [{ t: 's', now: 0, p: [['a', 1, 2, 0.5, 3, 0, 1]] }]);
+  // on the deck: the seventh field is 1 (since 13 Nov it is always there, 0 off a deck, then the pose's age)
+  assert.deepEqual(to(pose(r, 'a', 0, { l: 1 }).out, 'b'), [{ t: 's', now: 0, p: [['a', 1, 2, 0.5, 3, 0, 1, 0]] }]);
   assert.equal(r.peerView(r.players.get('a')).l, 1, 'a joiner hears the level in ok.peers');
-  // off it (l omitted, or 0): the six-field row of today
-  assert.deepEqual(to(pose(r, 'a', 100, { x: 5 }).out, 'b'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0]] }]);
+  // off it (l omitted, or 0): level 0
+  assert.deepEqual(to(pose(r, 'a', 100, { x: 5 }).out, 'b'), [{ t: 's', now: 100, p: [['a', 5, 2, 0.5, 3, 0, 0, 0]] }]);
   assert.equal('l' in r.peerView(r.players.get('a')), false);
-  assert.deepEqual(to(pose(r, 'a', 200, { x: 6, l: 0 }).out, 'b'), [{ t: 's', now: 200, p: [['a', 6, 2, 0.5, 3, 0]] }]);
+  assert.deepEqual(to(pose(r, 'a', 200, { x: 6, l: 0 }).out, 'b'), [{ t: 's', now: 200, p: [['a', 6, 2, 0.5, 3, 0, 0, 0]] }]);
   // any other level is a bad frame: the pose is not taken, and three in a row close the socket as any bad frame does
   const bad = pose(r, 'a', 500, { x: 9, l: 2 });
   assert.equal(r.players.get('a').pose.x, 6); assert.equal(r.players.get('a').bad, 1); assert.equal(bad.close, undefined);
@@ -738,4 +738,19 @@ test('enzo-v1 is a known zone while closed, and a pose at the track\'s far corne
   assert.equal(parseZone('enzo-v1'), 'enzo-v1'); assert.ok(!WORLD_RACE_TRACKS.includes('enzo-v1'), 'no live races there');
   const r = 575 - 45, a = Math.PI / 4;
   assert.equal(parsePose({ x: r * Math.cos(a), z: -r * Math.sin(a), h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 575 + 30, h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 606, h: 0, s: 0 }).ok, false);
+});
+
+// ── After the Cloudflare run (13 Nov 2026): rows carry the pose's age, so the page can time it when it was made ──
+test('room: a snapshot row is [id, x, z, h, s, j, l, age]: the level slot always there (0 or 1), then the ms the pose waited in the room', () => {
+  const r = room(); hi(r, 'a', 'A'); hi(r, 'b', 'B');
+  pose(r, 'a', 0); // flushed at once: age 0
+  pose(r, 'a', 60, { x: 5 }); // held: the last snapshot was at 0
+  pose(r, 'b', 80, { x: 7, l: 1 });
+  const f = r.flush(100);
+  const s = to(f.out, 'a')[0];
+  assert.deepEqual(s.p.find(p => p[0] === 'a'), ['a', 5, 2, 0.5, 3, 0, 0, 40]);
+  assert.deepEqual(s.p.find(p => p[0] === 'b'), ['b', 7, 2, 0.5, 3, 0, 1, 20]);
+  // what a page from before reads: the seventh field is 1 only on a deck, so an age never looks like a level
+  for (const [id, , , , , , l] of s.p) assert.equal(l === 1, id === 'b');
+  assert.deepEqual(snaps(pose(r, 'a', 500).out)[0][1].p[0].slice(6), [0, 0], 'flushed on arrival: age 0');
 });

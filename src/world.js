@@ -316,6 +316,7 @@ export class Room {
       p.bad = 0;
       if (over(p.times, WORLD_POSE_MAX_HZ)) return flooded(); // dropped; a sustained flood closes the socket
       if (pose.j) { if (now - p.lastJump < WORLD_JUMP_MS) pose.j = false; else p.lastJump = now; }
+      pose.at = now; // when it arrived: the row's age is measured from here
       p.pose = pose;
       this.dirty.add(id);
       const wait = WORLD_SNAPSHOT_MS - (now - this.lastSnap);
@@ -499,8 +500,10 @@ export class Room {
     for (const id of this.dirty) {
       const q = this.players.get(id);
       if (!q?.pose) continue;
-      const row = [q.id, q.pose.x, q.pose.z, q.pose.h, q.pose.s, q.pose.j ? 1 : 0];
-      if (q.pose.l) row.push(1); // on a bridge deck: a seventh field, which pages from before decks never read
+      // [id, x, z, h, s, j, l, age]. l (1 on a bridge deck, else 0) is always there now, so the age can follow it without a page
+      // from before ever reading an age as a level; age is the ms the pose waited in the room, so a page can time each pose
+      // from when it arrived here rather than when the snapshot reached it (13 Nov 2026)
+      const row = [q.id, q.pose.x, q.pose.z, q.pose.h, q.pose.s, q.pose.j ? 1 : 0, q.pose.l ? 1 : 0, Math.max(0, Math.round(now - (q.pose.at ?? now)))];
       const s = snaps.get(q.zone);
       if (s) s.p.push(row); else snaps.set(q.zone, { t: 's', now, p: [row] });
     }
