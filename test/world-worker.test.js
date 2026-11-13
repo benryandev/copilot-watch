@@ -303,3 +303,34 @@ test('deliver serialises each distinct message once, however many sockets it goe
   for (const s of socks) assert.deepEqual(s.sent[0], { t: 's', now: 1, p: [['a', 1, 2, 0, 3, 0]] });
   assert.deepEqual(socks[0].sent[1], other);
 });
+
+test('World /ws: the main room keys five sockets from one address by that address whatever x-load-ip says (the fifth is refused ip); the load room keys them by x-load-ip', async () => {
+  const { LOAD_IP_HEADER } = await import('../src/world.js');
+  const ns = { idFromName: n => ({ name: n, equals: o => o?.name === n }) };
+  const RealResponse = globalThis.Response;
+  // Node has no WebSocketPair and refuses status 101: stand-ins for the length of this test
+  globalThis.WebSocketPair = class { constructor() { this[0] = {}; this[1] = { serializeAttachment() {}, deserializeAttachment() {} }; } };
+  globalThis.Response = class extends RealResponse { constructor(b, init = {}) { super(b, init.status === 101 ? { ...init, status: 200 } : init); if (init.status === 101) Object.defineProperty(this, 'status', { value: 101 }); } };
+  try {
+    for (const [name, want] of [['main', [101, 101, 101, 101, 403]], ['load', [101, 101, 101, 101, 101]]]) {
+      const w = new World(Object.assign(fakeCtx(), { id: ns.idFromName(name) }), { KV: memKV(), RACE_ADMIN_TOKEN: 'admin-1', WORLD: ns });
+      await w.ready;
+      const got = [];
+      for (let i = 0; i < 5; i++) {
+        const r = await w.fetch(new RealRequest('https://w/ws', { headers: { 'cf-connecting-ip': '1.2.3.4', [LOAD_IP_HEADER]: '10.0.0.' + i, [RACE_ADMIN_HEADER]: 'admin-1' } }));
+        got.push(r.status);
+        if (r.status === 403) assert.equal((await r.json()).error, 'ip');
+      }
+      assert.deepEqual(got, want, name);
+    }
+  } finally { globalThis.Response = RealResponse; delete globalThis.WebSocketPair; }
+});
+const RealRequest = globalThis.Request;
+
+test('Room honours its max (the load room passes LOAD_ROOM_MAX)', async () => {
+  const { Room, WORLD_MAX } = await import('../src/world.js');
+  assert.equal(new Room().max, WORLD_MAX);
+  const small = new Room({ max: 3 });
+  for (let i = 0; i < 3; i++) assert.equal(small.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
+  assert.deepEqual(small.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
+});
