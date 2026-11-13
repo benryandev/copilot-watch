@@ -160,7 +160,7 @@ test('World closes the older socket with 4001 dup when the same device joins aga
 test('the load room: /ws?room=load with the load key reaches its own object; a wrong or missing key is 403, never the main room', async () => {
   const { loadKey } = await import('../src/world-worker.js');
   const { previewKey } = await import('../src/comp.js');
-  const e = env();
+  const e = env(); await e.KV.put('world:load:on', '1'); // the gate open (a run)
   const K = await loadKey(e);
   assert.match(K, /^[0-9a-f]{16}$/);
   assert.notEqual(K, await previewKey(e), 'not the competition preview key, though both come from the one admin token');
@@ -182,7 +182,7 @@ test('the load room: /ws?room=load with the load key reaches its own object; a w
 
 test('the load room: GET /load-key is admin only; its figures need the key or the admin; announce and the plain routes stay on main', async () => {
   const { loadKey } = await import('../src/world-worker.js');
-  const e = env(), K = await loadKey(e), A = { [RACE_ADMIN_HEADER]: 'admin-1' };
+  const e = env(), K = await loadKey(e), A = { [RACE_ADMIN_HEADER]: 'admin-1' }; await e.KV.put('world:load:on', '1');
   assert.equal((await handler.fetch(req('/load-key'), e)).status, 403);
   assert.equal((await handler.fetch(req('/load-key', { headers: { [RACE_ADMIN_HEADER]: 'nope' } }), e)).status, 403);
   const lk = await handler.fetch(req('/load-key', { headers: A }), e);
@@ -203,6 +203,61 @@ test('the load room: GET /load-key is admin only; its figures need the key or th
   assert.equal((await (await handler.fetch(req('/kick?room=load', { method: 'POST', body: '{}', headers: A }), e)).json()).id, 'id:load');
   // a record announcement from the board worker goes to the main room only, whatever it names
   assert.equal((await (await handler.fetch(req('/announce?room=load', { method: 'POST', body: '{"t":"record"}', headers: A }), e)).json()).id, 'id:main');
+});
+
+test('the load room is closed by default: without world:load:on every load route is 403; /load-open opens it for 30 min, /load-close shuts it and drops its sockets', async () => {
+  const { loadKey } = await import('../src/world-worker.js');
+  const calls = [];
+  const world = { idFromName: n => 'id:' + n, get: id => ({ fetch: async r => { calls.push([id, new URL(r.url).pathname]); return new Response(JSON.stringify({ forwarded: new URL(r.url).pathname, id, online: 3 }), { headers: { 'content-type': 'application/json' } }); } }) };
+  const e = env({ WORLD: world }), K = await loadKey(e), A = { [RACE_ADMIN_HEADER]: 'admin-1' };
+  const closed = async (r, what) => { assert.equal(r.status, 403, what); assert.equal((await r.json()).error, 'closed', what); };
+  await closed(await handler.fetch(ws('/ws?room=load&key=' + K), e), 'ws');
+  await closed(await handler.fetch(req('/presence?room=load&key=' + K), e), 'presence');
+  await closed(await handler.fetch(req('/presence?room=load', { headers: A }), e), 'presence admin');
+  await closed(await handler.fetch(req('/who?room=load', { headers: A }), e), 'who');
+  await closed(await handler.fetch(req('/restart?room=load', { method: 'POST', headers: A }), e), 'restart');
+  await closed(await handler.fetch(req('/kick?room=load', { method: 'POST', body: '{}', headers: A }), e), 'kick');
+  assert.equal((await handler.fetch(ws('/ws?room=load&key=0123456789abcdef'), e)).status, 403, 'a wrong key is still just forbidden');
+  assert.equal((await (await handler.fetch(ws('/ws?room=load&key=0123456789abcdef'), e)).json()).error, 'forbidden', 'only a key holder learns the room is closed');
+  assert.deepEqual(calls, [], 'no load room object was reached');
+  // the main room does not care about the gate
+  assert.equal((await (await handler.fetch(ws('/ws'), e)).json()).id, 'id:main');
+  // open: admin only, POST only, a 30 minute key
+  assert.equal((await handler.fetch(req('/load-open', { method: 'POST' }), e)).status, 403);
+  assert.equal((await handler.fetch(req('/load-open', { headers: A }), e)).status, 404);
+  e.KV.now = 1_000_000;
+  const o = await handler.fetch(req('/load-open', { method: 'POST', headers: A }), e);
+  assert.equal(o.status, 200); assert.equal((await o.json()).minutes, 30);
+  assert.equal(e.KV.m.get('world:load:on').exp, 1_000_000 + 30 * 60_000);
+  assert.deepEqual(await (await handler.fetch(ws('/ws?room=load&key=' + K), e)).json(), { forwarded: '/ws', id: 'id:load', online: 3 });
+  // it lapses on its own
+  e.KV.now += 30 * 60_000;
+  await closed(await handler.fetch(ws('/ws?room=load&key=' + K), e), 'after 30 min');
+  await handler.fetch(req('/load-open', { method: 'POST', headers: A }), e);
+  // close: admin only; deletes the key and drops the load room's sockets (its /restart), never main's
+  assert.equal((await handler.fetch(req('/load-close', { method: 'POST' }), e)).status, 403);
+  calls.length = 0;
+  const c = await handler.fetch(req('/load-close', { method: 'POST', headers: A }), e);
+  assert.equal(c.status, 200); assert.deepEqual(await c.json(), { ok: true, dropped: 3 });
+  assert.equal(await e.KV.get('world:load:on'), null);
+  assert.deepEqual(calls, [['id:load', '/restart']]);
+  await closed(await handler.fetch(ws('/ws?room=load&key=' + K), e), 'after close');
+});
+
+test('the load room object closes its own sockets once the gate is shut (read at most every 10 s); the main room never reads it', async () => {
+  const { LOAD_ON_KEY, LOAD_ON_TTL_MS } = await import('../src/world.js');
+  assert.equal(LOAD_ON_KEY, 'world:load:on'); assert.equal(LOAD_ON_TTL_MS, 10_000);
+  const ns = { idFromName: n => ({ name: n, equals: o => o?.name === n }) };
+  const idCtx = name => Object.assign(fakeCtx(), { id: ns.idFromName(name) });
+  for (const [name, closes] of [['load', true], ['main', false]]) {
+    const kv = memKV();
+    const w = new World(idCtx(name), { KV: kv, RACE_ADMIN_TOKEN: 'x', WORLD: ns }); await w.ready;
+    const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+    w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+    await w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'A' }));
+    assert.deepEqual(a.closed, closes ? [1001, 'closed'] : null, name);
+    assert.equal(kv.log.some(([, k]) => k === 'world:load:on'), closes, `${name} reads the gate`);
+  }
 });
 
 test('the load room object: x-load-ip names the socket\'s address there and nowhere else; it holds LOAD_ROOM_MAX', async () => {

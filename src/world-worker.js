@@ -2,7 +2,7 @@
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
 // trading alerts. One Durable Object ("main") holds everyone connected (a second, "load", is for load tests only, see below);
 // src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, offChecker, wireOf } from './world.js';
+import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, LOAD_ON_KEY, LOAD_ON_TTL_MS, offChecker, wireOf } from './world.js';
 import { RACE_ORIGINS, RACE_ADMIN_HEADER, hashHex } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
@@ -27,7 +27,12 @@ const room = (env, name = ROOM) => env.WORLD.get(env.WORLD.idFromName(name));
 // differ); GET /load-key with the admin header is the only place it is returned. Its own /presence needs the key or the
 // admin header; /who, /kick and /restart take room=load with the admin header; /announce (a record) goes to main only.
 // Inside it a socket's address may be named by x-load-ip (one machine holds hundreds of sockets); the main room ignores it.
+// The room is closed by default (review I1, 13 Nov 2026): every load route also needs the KV key world:load:on, which
+// POST /load-open sets for 30 minutes and POST /load-close deletes (dropping the load room's sockets). A key holder learns
+// "closed"; anyone else only "forbidden". The load object re-reads the gate at most every 10 s and closes its sockets when it is gone.
 const LOAD_ROOM = 'load';
+const LOAD_OPEN_SEC = 30 * 60;
+const gateOpen = async env => (await env.KV.get(LOAD_ON_KEY)) != null;
 /** The load room's key: 16 hex derived from the admin token, or null with no token. */
 export async function loadKey(env) {
   return env?.RACE_ADMIN_TOKEN ? (await hashHex('world:load:' + env.RACE_ADMIN_TOKEN)).slice(0, 16) : null;
@@ -51,15 +56,18 @@ export default {
     const { pathname } = url;
     if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
     const load = url.searchParams.get('room') === LOAD_ROOM; // exactly 'load'; anything else is the main room, as before
+    const closed = () => json({ error: 'closed' }, 403, origin);
     if (pathname === '/ws') {
       if (!RACE_ORIGINS.includes(origin)) return json({ error: 'origin' }, 403, origin);
       if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return json({ error: 'upgrade' }, 426, origin);
       if (load && !(await keyOk(url, env))) return json({ error: 'forbidden' }, 403, origin);
+      if (load && !(await gateOpen(env))) return closed();
       if ((await env.KV.get(WORLD_OFF_KEY)) != null) return json({ error: 'off' }, 503, origin);
       return room(env, load ? LOAD_ROOM : ROOM).fetch(req);
     }
     if (pathname === '/presence' && req.method === 'GET') {
       if (load && !isAdmin(req, env) && !(await keyOk(url, env))) return json({ error: 'forbidden' }, 403, origin);
+      if (load && !(await gateOpen(env))) return closed();
       const r = await room(env, load ? LOAD_ROOM : ROOM).fetch(req);
       return new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(origin) } });
     }
@@ -67,8 +75,20 @@ export default {
       if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
       return json({ key: await loadKey(env) }, 200, origin);
     }
+    if ((pathname === '/load-open' || pathname === '/load-close') && req.method === 'POST') {
+      if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
+      if (pathname === '/load-open') {
+        await env.KV.put(LOAD_ON_KEY, '1', { expirationTtl: LOAD_OPEN_SEC });
+        return json({ ok: true, minutes: LOAD_OPEN_SEC / 60 }, 200, origin);
+      }
+      await env.KV.delete(LOAD_ON_KEY);
+      const r = await room(env, LOAD_ROOM).fetch(new Request('https://world/restart', { method: 'POST' })); // drops the load room's sockets only
+      let online = null; try { online = (await r.json()).online ?? null; } catch { /* none */ }
+      return json({ ok: true, dropped: online }, 200, origin);
+    }
     if ((pathname === '/who' && req.method === 'GET') || ((pathname === '/kick' || pathname === '/restart' || pathname === '/announce') && req.method === 'POST')) {
       if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
+      if (load && pathname !== '/announce' && !(await gateOpen(env))) return closed();
       return room(env, load && pathname !== '/announce' ? LOAD_ROOM : ROOM).fetch(req); // a record is the main room's news only
     }
     if (pathname.startsWith('/board/') && req.method === 'POST') {
@@ -114,6 +134,7 @@ export class World {
     this.flushTimer = null;
     this.paused = offChecker(() => env.KV.get(WORLD_OFF_KEY)); // one KV read per 30 s, not one per pose
     this.load = isLoadRoom(ctx, env); // the load room: x-load-ip counts, and it holds LOAD_ROOM_MAX
+    this.gate = this.load ? offChecker(() => env.KV.get(LOAD_ON_KEY), LOAD_ON_TTL_MS) : null; // true while the gate key exists
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const blocks = (await ctx.storage.get('blocks')) || {};
       let guests = {};
@@ -232,6 +253,7 @@ export class World {
     const id = this.idOf(ws);
     if (!id) return ws.close(1008, 'unknown');
     if (await this.paused(Date.now())) return this.pauseAll();
+    if (this.gate && !(await this.gate(Date.now()))) return this.pauseAll('closed'); // the load room's gate was shut or lapsed
     const res = this.room.onMessage(id, typeof message === 'string' ? message : '', Date.now());
     this.deliver(res.out);
     const a = this.room.attachment(id), cur = ws.deserializeAttachment();
@@ -245,8 +267,8 @@ export class World {
   }
 
   /** The kill switch is on: close every socket; the worker refuses new ones until the key is gone. */
-  pauseAll() {
-    for (const [id, ws] of this.sockets) { this.room.close(id); try { ws.close(1001, 'paused'); } catch { /* gone */ } }
+  pauseAll(reason = 'paused') {
+    for (const [id, ws] of this.sockets) { this.room.close(id); try { ws.close(1001, reason); } catch { /* gone */ } }
     this.sockets.clear();
     this.room.restoreRace(null);
     this.ctx.storage.put('race', null).catch(() => {});

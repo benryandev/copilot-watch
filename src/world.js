@@ -82,6 +82,8 @@ export function parsePose(m) {
 
 export const WORLD_MAX = 300; // sockets in the room (200 until 13 Nov 2026: a 250-driver crowd at the Enzo launch)
 export const LOAD_IP_HEADER = 'x-load-ip'; // the address a load test names per socket (world-worker.js clientAddr, honoured in the load room only)
+export const LOAD_ON_KEY = 'world:load:on'; // the load room's gate: while this KV key exists the load room is open (POST /load-open sets it for 30 min)
+export const LOAD_ON_TTL_MS = 10_000; // how long the load room trusts its last read of the gate
 export const LOAD_ROOM_MAX = 300; // sockets in the load room (world-worker.js), whatever WORLD_MAX becomes
 export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
