@@ -334,3 +334,94 @@ test('Room honours its max (the load room passes LOAD_ROOM_MAX)', async () => {
   for (let i = 0; i < 3; i++) assert.equal(small.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
   assert.deepEqual(small.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
 });
+
+// ── After the Cloudflare run (13 Nov 2026): the owner was closed out of an open load room ──
+test('the load room gate: two messages on a freshly built object while the first KV read is still pending close nobody', async () => {
+  const ns = { idFromName: n => ({ name: n, equals: o => o?.name === n }) };
+  let release; const pending = new Promise(r => { release = r; });
+  const kv = memKV(); await kv.put('world:load:on', '1');
+  const slowKV = { ...kv, get: async k => (k === 'world:load:on' ? (await pending, kv.get(k)) : kv.get(k)) };
+  const w = new World(Object.assign(fakeCtx(), { id: ns.idFromName('load') }), { KV: slowKV, RACE_ADMIN_TOKEN: 'x', WORLD: ns });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  const m1 = w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'Owner' }));
+  const m2 = w.webSocketMessage(a, JSON.stringify({ t: 'ping', echo: 1 }));
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(a.closed, null, 'nobody is closed while the first read is in flight');
+  release(); await Promise.all([m1, m2]);
+  assert.equal(a.closed, null, 'the read said open');
+  assert.equal(w.room.online(), 1);
+});
+
+test('kvFlag: only the caller that starts a read waits on it (never past the timeout); others get the cached answer at once; a hung read is abandoned and its late answer ignored', async () => {
+  const { kvFlag } = await import('../src/world.js');
+  const tick = ms => new Promise(r => setTimeout(r, ms));
+  let reads = 0, mode = 'ok', value = '1';
+  const hung = [];
+  const read = async () => { reads++; if (mode === 'throw') throw new Error('kv down'); if (mode === 'hang') return new Promise(r => hung.push(() => r(value))); return value; };
+  const gate = kvFlag(read, { ttl: 10_000, timeoutMs: 50, initial: true });
+  assert.deepEqual(await Promise.all([gate(0), gate(1)]), [true, true]); assert.equal(reads, 1);
+  mode = 'throw';
+  assert.equal(await gate(10_000), true, 'a failed read keeps the last answer'); assert.equal(reads, 2);
+  // a read that never settles: its starter waits the timeout and no longer; a caller meanwhile returns at once
+  mode = 'hang';
+  let t0 = Date.now();
+  const starter = gate(20_000);
+  const t1 = Date.now(); assert.equal(await gate(20_001), true); assert.ok(Date.now() - t1 < 20, 'a second caller does not wait');
+  assert.equal(await starter, true); assert.ok(Date.now() - t0 < 200, 'the starter waits the timeout at most');
+  assert.equal(reads, 3);
+  assert.equal(await gate(25_000), true); assert.equal(reads, 3, 'inside the ttl: the cached answer, no new read');
+  // past the ttl a fresh read starts (the hung one was abandoned), and its answer counts
+  mode = 'ok'; value = null;
+  assert.equal(await gate(30_000), false, 'a later read that answers is seen'); assert.equal(reads, 4);
+  // the abandoned read answering late is ignored
+  value = '1'; hung.forEach(f => f()); await tick(5);
+  assert.equal(await gate(30_001), false, 'the late answer of an abandoned read changes nothing');
+});
+
+test('the kill switch on a fresh object: the first caller waits for the first read; a caller meanwhile is not paused; a read that never settles is retried after 30 s and the switch is still seen', async () => {
+  const { offChecker } = await import('../src/world.js');
+  let value = '1', hang = true, reads = 0, release = null;
+  const paused = offChecker(async () => { reads++; if (hang) return new Promise(r => { release = () => r(value); }); return value; }, 30_000, 50);
+  const first = paused(0);
+  assert.equal(await paused(1), false, 'before any completed read: not paused, as before today');
+  release(); assert.equal(await first, true, 'the first caller gets the read it started');
+  hang = true;
+  assert.equal(await paused(30_000), true, 'a read that never settles: the last answer, after the timeout');
+  hang = false; value = null;
+  assert.equal(await paused(60_000), false, 'retried after the ttl, and seen'); assert.equal(reads, 3);
+});
+
+test('the kill switch is read as before: absent is not paused, present is paused, once per 30 s; a failed read keeps the last answer instead of throwing', async () => {
+  const { offChecker } = await import('../src/world.js');
+  let value = null, fail = false, reads = 0;
+  const paused = offChecker(async () => { reads++; if (fail) throw new Error('kv'); return value; });
+  assert.equal(await paused(0), false); value = '1';
+  assert.equal(await paused(29_999), false); assert.equal(await paused(30_000), true);
+  fail = true;
+  assert.equal(await paused(60_000), true, 'kept, and no exception out of the message handler');
+  assert.equal(reads, 3);
+});
+
+test('a socket whose close() throws (already closing) does not throw out of the message handler', async () => {
+  const w = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x' });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  a.close = () => { throw new TypeError('WebSocket already closed'); };
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  await w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'A' }));
+  for (let i = 0; i < 2; i++) await w.webSocketMessage(a, 'x');
+  await assert.doesNotReject(w.webSocketMessage(a, 'x'), 'the third bad frame closes it');
+  assert.equal(w.room.online(), 0); assert.equal(w.sockets.has('a'), false);
+});
+
+test('a socket whose serializeAttachment() throws (closing) does not throw out of the message handler; the hi still joins', async () => {
+  const w = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x' });
+  await w.ready;
+  const a = fakeWs({ id: 'a', ipKey: 'k', since: 0 });
+  a.serializeAttachment = () => { throw new TypeError('WebSocket is closed'); };
+  w.room.open('a', { ipKey: 'k' }, 0); w.sockets.set('a', a);
+  await assert.doesNotReject(w.webSocketMessage(a, JSON.stringify({ t: 'hi', v: 1, name: 'A' })));
+  assert.equal(w.room.online(), 1);
+});

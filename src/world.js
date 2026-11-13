@@ -3,18 +3,34 @@
 import { cleanName, parseDevice } from './race.js';
 import { raceTrack, TRACK_IDS } from './race-tracks.js';
 
-export const WORLD_VERSION = '2026-11-13.1'; // bumped on deploy so /presence shows which code the room runs
+export const WORLD_VERSION = '2026-11-13.2'; // bumped on deploy so /presence shows which code the room runs
 export const WORLD_OFF_KEY = 'world:off'; // any value under this KV key pauses new connections and closes live ones
 export const WORLD_OFF_TTL_MS = 30_000; // how long the room trusts its last read of the kill switch
 
-/** A cached read of the kill switch: `read()` resolves to the KV value (null when absent); re-read at most once per ttl. */
-export function offChecker(read, ttl = WORLD_OFF_TTL_MS) {
-  let at = -Infinity, off = false;
+/** A cached read of a KV flag: `read()` resolves to the KV value (null when absent); the answer is whether it is present.
+ * At most one read per `ttl`. Only the caller that starts a read waits on it, and never more than `timeoutMs`; every caller
+ * while a read is in flight gets the cached answer at once (`initial` before any read has completed). A read that throws keeps
+ * the last answer. A read slower than `timeoutMs` is abandoned: the next caller past the ttl starts a fresh one, and the
+ * abandoned read's late answer is ignored. Only a completed, current read changes the answer. (13 Nov 2026: a stale initial
+ * `false` closed the load room's owner; then a hung read made every main-room message wait. Neither can happen now.) */
+export function kvFlag(read, { ttl, timeoutMs = 2000, initial = false }) {
+  let at = -Infinity, value = initial, inflight = null;
   return async now => {
-    if (now - at >= ttl) { at = now; off = (await read()) != null; }
-    return off;
+    if (inflight || now - at < ttl) return value;
+    at = now;
+    const job = { abandoned: false };
+    job.done = (async () => { try { const v = (await read()) != null; if (!job.abandoned) value = v; } catch { /* keep the last answer */ } })();
+    inflight = job;
+    let timer;
+    const late = await Promise.race([job.done.then(() => false), new Promise(r => { timer = setTimeout(() => r(true), timeoutMs); })]);
+    clearTimeout(timer);
+    if (late) job.abandoned = true;
+    if (inflight === job) inflight = null;
+    return value;
   };
 }
+/** The kill switch: true while `world:off` exists; absent (and before the first completed read) is not paused. */
+export const offChecker = (read, ttl = WORLD_OFF_TTL_MS, timeoutMs = 2000) => kvFlag(read, { ttl, timeoutMs, initial: false });
 
 export const WORLD_RADIUS = 605; // m from the world centre (site world 575 m plus a 30 m margin; the Lagoon is inside it now): anything further is not a place a car can be
 export const WORLD_MAX_SPEED = 40; // m/s, above the car's top speed with a margin for a jump landing
@@ -301,6 +317,7 @@ export class Room {
       p.bad = 0;
       if (over(p.times, WORLD_POSE_MAX_HZ)) return flooded(); // dropped; a sustained flood closes the socket
       if (pose.j) { if (now - p.lastJump < WORLD_JUMP_MS) pose.j = false; else p.lastJump = now; }
+      pose.at = now; // when it arrived: the row's age is measured from here
       p.pose = pose;
       this.dirty.add(id);
       const wait = WORLD_SNAPSHOT_MS - (now - this.lastSnap);
@@ -484,8 +501,10 @@ export class Room {
     for (const id of this.dirty) {
       const q = this.players.get(id);
       if (!q?.pose) continue;
-      const row = [q.id, q.pose.x, q.pose.z, q.pose.h, q.pose.s, q.pose.j ? 1 : 0];
-      if (q.pose.l) row.push(1); // on a bridge deck: a seventh field, which pages from before decks never read
+      // [id, x, z, h, s, j, l, age]. l (1 on a bridge deck, else 0) is always there now, so the age can follow it without a page
+      // from before ever reading an age as a level; age is the ms the pose waited in the room, so a page can time each pose
+      // from when it arrived here rather than when the snapshot reached it (13 Nov 2026)
+      const row = [q.id, q.pose.x, q.pose.z, q.pose.h, q.pose.s, q.pose.j ? 1 : 0, q.pose.l ? 1 : 0, Math.max(0, Math.round(now - (q.pose.at ?? now)))];
       const s = snaps.get(q.zone);
       if (s) s.p.push(row); else snaps.set(q.zone, { t: 's', now, p: [row] });
     }

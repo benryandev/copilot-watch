@@ -6,7 +6,7 @@ import { Room, WORLD_NEAR_FROM, WORLD_NEAR_LEAVE, WORLD_NEAR, WORLD_NEAR_KEEP, W
 
 // A page that knows the crowd's cut says near: true in its hi (review M1); every helper here is such a page unless told otherwise
 const hi = (r, id, now = 0, extra = {}) => { r.open(id, { ipKey: 'k' + id }, now); return r.onMessage(id, JSON.stringify({ t: 'hi', v: 1, name: 'N' + id, raceTracks: true, near: true, ...extra }), now); };
-const place = (r, id, x, z = 0) => { r.players.get(id).pose = { ok: true, x, z, h: 0, s: 3, j: false }; r.dirty.add(id); };
+const place = (r, id, x, z = 0, at = 900) => { r.players.get(id).pose = { ok: true, x, z, h: 0, s: 3, j: false, at }; r.dirty.add(id); };
 const id = i => 'd' + String(i).padStart(3, '0');
 /** n players in the hub, d000 at x 0, d001 at x 2, ... all moving this flush. */
 function crowd(n, { zone } = {}) {
@@ -28,7 +28,7 @@ test('near: at 60 movers or fewer every recipient gets the one zone snapshot, by
     const dirty = [...r.dirty];
     const f = r.flush(1000);
     // What flush() sent before interest filtering: one object per zone, every mover's row in arrival order, to every joined player there
-    const expect = JSON.stringify({ t: 's', now: 1000, p: dirty.map(d => { const q = r.players.get(d).pose; return [d, q.x, q.z, q.h, q.s, 0]; }) });
+    const expect = JSON.stringify({ t: 's', now: 1000, p: dirty.map(d => { const q = r.players.get(d).pose; return [d, q.x, q.z, q.h, q.s, 0, 0, 1000 - q.at]; }) });
     assert.equal(f.out.length, n);
     for (const [, m] of f.out) assert.equal(wireOf(m), expect, `n ${n}`);
     assert.ok(f.out.every(([, m]) => m === f.out[0][1]), 'one object for everyone, so the shell serialises it once');
@@ -189,7 +189,7 @@ test('near: the first cut after a wake-up names every mover outside the set; a l
   assert.deepEqual(oTo(r.flush(1500).out, id(0)), [id(99)]);
 });
 
-// flush() as it was at f14648e, before interest filtering: what every page got
+// flush() as it was at f14648e, before interest filtering: what every page got (plus, since 13 Nov, the level slot and the age)
 function oldFlush(r, now) {
   const snaps = new Map();
   for (const id of r.dirty) {
@@ -197,6 +197,8 @@ function oldFlush(r, now) {
     if (!q?.pose) continue;
     const row = [q.id, q.pose.x, q.pose.z, q.pose.h, q.pose.s, q.pose.j ? 1 : 0];
     if (q.pose.l) row.push(1);
+    else row.push(0); // since 13 Nov: the level slot always, then the age (the only change to the rows)
+    row.push(Math.max(0, Math.round(now - (q.pose.at ?? now))));
     const s = snaps.get(q.zone);
     if (s) s.p.push(row); else snaps.set(q.zone, { t: 's', now, p: [row] });
   }
@@ -214,6 +216,7 @@ test('near: at 60 movers or fewer, and for every page that did not say near, the
       for (let i = 0; i < n; i++) if (rnd() < 0.9) {
         const p = r.players.get(id(i)); p.pose = { ok: true, x: Math.round((rnd() * 800 - 400)) / 10 * 10, z: Math.round(rnd() * 4000 - 2000) / 10, h: Math.round(rnd() * 600 - 300) / 100, s: Math.round(rnd() * 400) / 10, j: rnd() < 0.05 };
         if (rnd() < 0.1) p.pose.l = 1;
+        p.pose.at = 1000 + k * 100 - Math.floor(rnd() * 100);
         r.dirty.add(id(i));
       }
       const want = oldFlush(r, 1000 + k * 100).map(([to, m]) => [to, JSON.stringify(m)]);
