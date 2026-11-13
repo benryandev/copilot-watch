@@ -81,7 +81,8 @@ export function parsePose(m) {
 // ---- the room ----
 
 export const WORLD_MAX = 300; // sockets in the room (200 until 13 Nov 2026: a 250-driver crowd at the Enzo launch)
-export const LOAD_IP_HEADER = 'x-load-ip'; // the address a local load test names per socket (world-worker.js clientAddr, honoured only under WORLD_LOADTEST=1)
+export const LOAD_IP_HEADER = 'x-load-ip'; // the address a load test names per socket (world-worker.js clientAddr, honoured in the load room only)
+export const LOAD_ROOM_MAX = 300; // sockets in the load room (world-worker.js), whatever WORLD_MAX becomes
 export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms
@@ -173,7 +174,7 @@ export const wireOf = m => m[WIRE] ?? JSON.stringify(m);
 export class Room {
   /** @param {{ownerToken?: string, blocks?: Record<string, number>}} o blocks: kick blocks keyed s:<id> / i:<ipKey> → until ms */
   /** guests: { token: [names] } lets a named person (Shan, say) wear their own reserved name and nothing else */
-  /** max: sockets in the room, WORLD_MAX unless the shell's local load-test switch says otherwise (world-worker.js roomMax) */
+  /** max: sockets in the room, WORLD_MAX (the shell's load room passes LOAD_ROOM_MAX) */
   constructor({ ownerToken = null, guests = {}, blocks = {}, raceTracks = WORLD_RACE_TRACKS, max = WORLD_MAX } = {}) {
     this.ownerToken = ownerToken;
     this.max = max;

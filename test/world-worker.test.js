@@ -157,38 +157,83 @@ test('World closes the older socket with 4001 dup when the same device joins aga
   assert.equal((await (await w.fetch(new Request('https://w/presence'))).json()).online, 1);
 });
 
-test('load-test switch: x-load-ip and WORLD_LOADTEST_MAX count only with WORLD_LOADTEST=1, and the address only with the admin token', async () => {
-  const { clientAddr, roomMax, loadTestOn } = await import('../src/world-worker.js');
-  const { WORLD_MAX, Room, LOAD_IP_HEADER } = await import('../src/world.js');
-  const { readFileSync } = await import('node:fs');
+test('the load room: /ws?room=load with the load key reaches its own object; a wrong or missing key is 403, never the main room', async () => {
+  const { loadKey } = await import('../src/world-worker.js');
+  const { previewKey } = await import('../src/comp.js');
+  const e = env();
+  const K = await loadKey(e);
+  assert.match(K, /^[0-9a-f]{16}$/);
+  assert.notEqual(K, await previewKey(e), 'not the competition preview key, though both come from the one admin token');
+  const { hashHex } = await import('../src/race.js');
+  assert.equal(K, (await hashHex('world:load:admin-1')).slice(0, 16), 'SHA-256 of a fixed prefix and the admin token, 16 hex');
+  assert.equal(await loadKey({}), null, 'no admin token, no key');
+  assert.deepEqual(await (await handler.fetch(ws('/ws?room=load&key=' + K), e)).json(), { forwarded: '/ws', id: 'id:load' });
+  for (const q of ['?room=load', '?room=load&key=', '?room=load&key=0123456789abcdef', '?room=load&key=' + K.toUpperCase(), '?room=load&key=' + K + '0']) {
+    const r = await handler.fetch(ws('/ws' + q), e);
+    assert.equal(r.status, 403, q); assert.equal((await r.json()).error, 'forbidden', q);
+  }
+  assert.equal((await handler.fetch(ws('/ws?room=load&key=' + K), env({ RACE_ADMIN_TOKEN: undefined }))).status, 403);
+  // anything else is the main room, exactly as before: no room, another room, a key without room=load
+  for (const q of ['', '?room=main', '?room=Load', '?key=' + K, '?room=loadx&key=' + K]) assert.deepEqual(await (await handler.fetch(ws('/ws' + q), e)).json(), { forwarded: '/ws', id: 'id:main' }, q);
+  // the kill switch closes both
+  await e.KV.put('world:off', '1');
+  assert.equal((await handler.fetch(ws('/ws?room=load&key=' + K), e)).status, 503);
+});
+
+test('the load room: GET /load-key is admin only; its figures need the key or the admin; announce and the plain routes stay on main', async () => {
+  const { loadKey } = await import('../src/world-worker.js');
+  const e = env(), K = await loadKey(e), A = { [RACE_ADMIN_HEADER]: 'admin-1' };
+  assert.equal((await handler.fetch(req('/load-key'), e)).status, 403);
+  assert.equal((await handler.fetch(req('/load-key', { headers: { [RACE_ADMIN_HEADER]: 'nope' } }), e)).status, 403);
+  const lk = await handler.fetch(req('/load-key', { headers: A }), e);
+  assert.equal(lk.status, 200); assert.equal((await lk.json()).key, K); assert.equal(lk.headers.get('cache-control'), 'no-store');
+  assert.equal((await handler.fetch(req('/load-key', { method: 'POST', headers: A }), e)).status, 404);
+  // presence: the main room's for everyone; the load room's only with its key (or the admin header)
+  assert.equal((await (await handler.fetch(req('/presence'), e)).json()).id, 'id:main');
+  assert.equal((await handler.fetch(req('/presence?room=load'), e)).status, 403);
+  assert.equal((await handler.fetch(req('/presence?room=load&key=0123456789abcdef'), e)).status, 403);
+  assert.equal((await (await handler.fetch(req('/presence?room=load&key=' + K), e)).json()).id, 'id:load');
+  assert.equal((await (await handler.fetch(req('/presence?room=load', { headers: A }), e)).json()).id, 'id:load');
+  // who, kick and restart: the admin header as always; room=load picks the load room, anything else is main
+  assert.equal((await handler.fetch(req('/restart?room=load', { method: 'POST' }), e)).status, 403);
+  assert.equal((await handler.fetch(req('/restart?room=load&key=' + K, { method: 'POST' }), e)).status, 403, 'the key alone does not restart');
+  assert.equal((await (await handler.fetch(req('/restart?room=load', { method: 'POST', headers: A }), e)).json()).id, 'id:load');
+  assert.equal((await (await handler.fetch(req('/restart', { method: 'POST', headers: A }), e)).json()).id, 'id:main');
+  assert.equal((await (await handler.fetch(req('/who?room=load', { headers: A }), e)).json()).id, 'id:load');
+  assert.equal((await (await handler.fetch(req('/kick?room=load', { method: 'POST', body: '{}', headers: A }), e)).json()).id, 'id:load');
+  // a record announcement from the board worker goes to the main room only, whatever it names
+  assert.equal((await (await handler.fetch(req('/announce?room=load', { method: 'POST', body: '{"t":"record"}', headers: A }), e)).json()).id, 'id:main');
+});
+
+test('the load room object: x-load-ip names the socket\'s address there and nowhere else; it holds LOAD_ROOM_MAX', async () => {
+  const { clientAddr, isLoadRoom } = await import('../src/world-worker.js');
+  const { WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER } = await import('../src/world.js');
+  assert.equal(LOAD_ROOM_MAX, 300);
   const r = (h = {}) => new Request('https://w/ws', { headers: { 'cf-connecting-ip': '1.2.3.4', ...h } });
-  const on = { RACE_ADMIN_TOKEN: 'admin-1', WORLD_LOADTEST: '1', WORLD_LOADTEST_MAX: '300' };
-  const admin = { [RACE_ADMIN_HEADER]: 'admin-1', [LOAD_IP_HEADER]: '10.0.0.7' };
-  // Production: no switch, so the header is ignored even from the admin, and the room is WORLD_MAX whatever the max var says
-  assert.equal(clientAddr(r(admin), { RACE_ADMIN_TOKEN: 'admin-1' }), '1.2.3.4');
-  assert.equal(clientAddr(r(admin), { ...on, WORLD_LOADTEST: 'true' }), '1.2.3.4', 'only the exact string "1"');
-  assert.equal(roomMax({ WORLD_LOADTEST_MAX: '300' }), WORLD_MAX);
-  assert.equal(loadTestOn({}), false);
-  // Switch on: the header without the admin token, or with a wrong one, is ignored
-  assert.equal(clientAddr(r({ [LOAD_IP_HEADER]: '10.0.0.7' }), on), '1.2.3.4');
-  assert.equal(clientAddr(r({ ...admin, [RACE_ADMIN_HEADER]: 'nope' }), on), '1.2.3.4');
-  assert.equal(clientAddr(r(admin), on), 'load:10.0.0.7');
-  assert.equal(clientAddr(r({ [RACE_ADMIN_HEADER]: 'admin-1' }), on), '1.2.3.4', 'no header: the real address');
-  // The size override: integers 1 to 1000 only, anything else is WORLD_MAX
-  assert.equal(roomMax(on), 300);
-  for (const v of ['0', '-5', '2.5', '5000', 'x', undefined]) assert.equal(roomMax({ ...on, WORLD_LOADTEST_MAX: v }), WORLD_MAX, String(v));
-  // The room honours its max, and defaults to WORLD_MAX
-  assert.equal(new Room().max, WORLD_MAX);
-  const big = new Room({ max: 3 });
-  for (let i = 0; i < 3; i++) assert.equal(big.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
-  assert.deepEqual(big.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
-  // The World object builds its room from the env
-  const w = new World(fakeCtx(), { KV: memKV(), ...on }); await w.ready; assert.equal(w.room.max, 300);
-  const w2 = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x', WORLD_LOADTEST_MAX: '300' }); await w2.ready; assert.equal(w2.room.max, WORLD_MAX);
+  assert.equal(clientAddr(r({ [LOAD_IP_HEADER]: '10.0.0.7' }), true), 'load:10.0.0.7');
+  assert.equal(clientAddr(r({ [LOAD_IP_HEADER]: '10.0.0.7', [RACE_ADMIN_HEADER]: 'admin-1' }), false), '1.2.3.4', 'the main room ignores it, admin or not');
+  assert.equal(clientAddr(r(), true), '1.2.3.4', 'a browser in the load room: its real address, and the per-address cap');
+  assert.equal(clientAddr(new Request('https://w/ws'), false), '');
+  // which object this is comes from its id, so it cannot be claimed by a header or a query
+  const ns = { idFromName: n => ({ name: n, equals: o => o?.name === n }) };
+  const idCtx = name => Object.assign(fakeCtx(), { id: ns.idFromName(name) });
+  assert.equal(isLoadRoom(idCtx('load'), { WORLD: ns }), true);
+  assert.equal(isLoadRoom(idCtx('main'), { WORLD: ns }), false);
+  assert.equal(isLoadRoom(fakeCtx(), { WORLD: ns }), false);
+  assert.equal(isLoadRoom(idCtx('load'), {}), false);
+  const load = new World(idCtx('load'), { KV: memKV(), RACE_ADMIN_TOKEN: 'x', WORLD: ns }); await load.ready;
+  assert.equal(load.load, true); assert.equal(load.room.max, LOAD_ROOM_MAX);
+  const main = new World(idCtx('main'), { KV: memKV(), RACE_ADMIN_TOKEN: 'x', WORLD: ns }); await main.ready;
+  assert.equal(main.load, false); assert.equal(main.room.max, WORLD_MAX);
   // workerd refuses a main module exporting anything but functions and classes (a string export broke wrangler dev)
   for (const [k, v] of Object.entries(await import('../src/world-worker.js'))) assert.ok(typeof v === 'function' || (k === 'default' && typeof v === 'object'), k);
-  // Never deployed: the switch is not in the deploy config
-  assert.doesNotMatch(readFileSync(new URL('../wrangler.world.toml', import.meta.url), 'utf8'), /WORLD_LOADTEST/);
+});
+
+test('the local-only load-test switch is gone: WORLD_LOADTEST and WORLD_LOADTEST_MAX do nothing', async () => {
+  const mod = await import('../src/world-worker.js');
+  assert.equal(mod.loadTestOn, undefined); assert.equal(mod.roomMax, undefined);
+  const { readFileSync } = await import('node:fs');
+  for (const f of ['../src/world-worker.js', '../src/world.js', '../package.json']) assert.doesNotMatch(readFileSync(new URL(f, import.meta.url), 'utf8'), /WORLD_LOADTEST/, f);
 });
 
 test('deliver serialises each distinct message once, however many sockets it goes to (a flush at 250 was 250 stringifies of one snapshot)', async () => {

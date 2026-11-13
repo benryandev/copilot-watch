@@ -1,8 +1,9 @@
 // copilot-world: the multiplayer room for the Strike ecosystem map (strikedrive.xyz).
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
-// trading alerts. One Durable Object ("main") holds everyone connected; src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_IP_HEADER, offChecker, wireOf } from './world.js';
-import { RACE_ORIGINS, RACE_ADMIN_HEADER } from './race.js';
+// trading alerts. One Durable Object ("main") holds everyone connected (a second, "load", is for load tests only, see below);
+// src/world.js is the logic, this file the plumbing.
+import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_ROOM_MAX, LOAD_IP_HEADER, offChecker, wireOf } from './world.js';
+import { RACE_ORIGINS, RACE_ADMIN_HEADER, hashHex } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
 
@@ -18,25 +19,29 @@ const cors = origin => (RACE_ORIGINS.includes(origin)
   : {});
 const json = (v, status, origin, extra = {}) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(origin), ...extra } });
 const isAdmin = (req, env) => !!env.RACE_ADMIN_TOKEN && safeEqual(req.headers.get(RACE_ADMIN_HEADER), env.RACE_ADMIN_TOKEN);
-const room = env => env.WORLD.get(env.WORLD.idFromName(ROOM));
+const room = (env, name = ROOM) => env.WORLD.get(env.WORLD.idFromName(name));
 
-// ── The local load test (tools/load/world-load.mjs, 13 Nov 2026) ──
-// One machine opens hundreds of sockets from one address, which the per-address cap (WORLD_IP_MAX) refuses after four, and a
-// crowd of 250 is over the room's WORLD_MAX. Both stay exactly as they are unless the var WORLD_LOADTEST is "1", which only a
-// local run sets on the command line (pnpm run dev:world --var WORLD_LOADTEST:1); it is never in wrangler.world.toml (a
-// test checks). Even then the address comes from x-load-ip only on a request that also carries the admin token.
-// (Only functions and classes may be exported from this module: workerd refuses any other export at startup.)
-export const loadTestOn = env => env?.WORLD_LOADTEST === '1';
-/** The client address the room keys a socket by: cf-connecting-ip, or under the load-test switch an admin's x-load-ip. */
-export function clientAddr(req, env) {
-  const fake = req.headers.get(LOAD_IP_HEADER);
-  if (fake && loadTestOn(env) && isAdmin(req, env)) return 'load:' + fake.slice(0, 64);
-  return req.headers.get('cf-connecting-ip') || '';
+// ── The load room (13 Nov 2026): a second object, 'load', for a load test on Cloudflare that no real visitor sees ──
+// /ws?room=load&key=<load key> reaches it; a wrong or missing key is refused (403), never sent to the main room. The key is
+// 16 hex of SHA-256 over a fixed prefix and the admin token (the competition's preview key uses another prefix, so the two
+// differ); GET /load-key with the admin header is the only place it is returned. Its own /presence needs the key or the
+// admin header; /who, /kick and /restart take room=load with the admin header; /announce (a record) goes to main only.
+// Inside it a socket's address may be named by x-load-ip (one machine holds hundreds of sockets); the main room ignores it.
+const LOAD_ROOM = 'load';
+/** The load room's key: 16 hex derived from the admin token, or null with no token. */
+export async function loadKey(env) {
+  return env?.RACE_ADMIN_TOKEN ? (await hashHex('world:load:' + env.RACE_ADMIN_TOKEN)).slice(0, 16) : null;
 }
-/** The room size: WORLD_MAX, or WORLD_LOADTEST_MAX (1 to 1000) under the load-test switch. */
-export function roomMax(env) {
-  const n = Number(env?.WORLD_LOADTEST_MAX);
-  return loadTestOn(env) && Number.isInteger(n) && n > 0 && n <= 1000 ? n : WORLD_MAX;
+const keyOk = async (url, env) => { const k = await loadKey(env); return !!k && safeEqual(url.searchParams.get('key'), k); };
+/** Whether this Durable Object is the load room: from its own id, so no header or query can claim it. */
+export function isLoadRoom(ctx, env) {
+  try { return !!(ctx?.id?.equals && env?.WORLD?.idFromName && ctx.id.equals(env.WORLD.idFromName(LOAD_ROOM))); } catch { return false; }
+}
+/** The address the room keys a socket by: cf-connecting-ip, or in the load room the x-load-ip a load tool names. */
+export function clientAddr(req, load) {
+  const fake = load && req.headers.get(LOAD_IP_HEADER);
+  if (fake) return 'load:' + fake.slice(0, 64);
+  return req.headers.get('cf-connecting-ip') || '';
 }
 
 export default {
@@ -45,19 +50,26 @@ export default {
     const origin = req.headers.get('origin') || '';
     const { pathname } = url;
     if (req.method === 'OPTIONS') return new Response(null, { status: RACE_ORIGINS.includes(origin) ? 204 : 403, headers: cors(origin) });
+    const load = url.searchParams.get('room') === LOAD_ROOM; // exactly 'load'; anything else is the main room, as before
     if (pathname === '/ws') {
       if (!RACE_ORIGINS.includes(origin)) return json({ error: 'origin' }, 403, origin);
       if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return json({ error: 'upgrade' }, 426, origin);
+      if (load && !(await keyOk(url, env))) return json({ error: 'forbidden' }, 403, origin);
       if ((await env.KV.get(WORLD_OFF_KEY)) != null) return json({ error: 'off' }, 503, origin);
-      return room(env).fetch(req);
+      return room(env, load ? LOAD_ROOM : ROOM).fetch(req);
     }
     if (pathname === '/presence' && req.method === 'GET') {
-      const r = await room(env).fetch(req);
+      if (load && !isAdmin(req, env) && !(await keyOk(url, env))) return json({ error: 'forbidden' }, 403, origin);
+      const r = await room(env, load ? LOAD_ROOM : ROOM).fetch(req);
       return new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(origin) } });
+    }
+    if (pathname === '/load-key' && req.method === 'GET') {
+      if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
+      return json({ key: await loadKey(env) }, 200, origin);
     }
     if ((pathname === '/who' && req.method === 'GET') || ((pathname === '/kick' || pathname === '/restart' || pathname === '/announce') && req.method === 'POST')) {
       if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
-      return room(env).fetch(req);
+      return room(env, load && pathname !== '/announce' ? LOAD_ROOM : ROOM).fetch(req); // a record is the main room's news only
     }
     if (pathname.startsWith('/board/') && req.method === 'POST') {
       if (!isAdmin(req, env)) return json({ error: 'forbidden' }, 403, origin);
@@ -101,11 +113,12 @@ export class World {
     this.sockets = new Map(); // id → WebSocket
     this.flushTimer = null;
     this.paused = offChecker(() => env.KV.get(WORLD_OFF_KEY)); // one KV read per 30 s, not one per pose
+    this.load = isLoadRoom(ctx, env); // the load room: x-load-ip counts, and it holds LOAD_ROOM_MAX
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const blocks = (await ctx.storage.get('blocks')) || {};
       let guests = {};
       try { guests = env.WORLD_GUEST_TOKENS ? JSON.parse(env.WORLD_GUEST_TOKENS) : {}; } catch { console.warn('WORLD_GUEST_TOKENS is not JSON'); }
-      this.room = new Room({ ownerToken: env.WORLD_OWNER_TOKEN || null, guests, blocks, max: roomMax(env) });
+      this.room = new Room({ ownerToken: env.WORLD_OWNER_TOKEN || null, guests, blocks, max: this.load ? LOAD_ROOM_MAX : WORLD_MAX });
       const joined = [], now = Date.now();
       for (const ws of ctx.getWebSockets()) {
         const a = ws.deserializeAttachment();
@@ -171,7 +184,7 @@ export class World {
     const { pathname } = new URL(req.url);
     const now = Date.now();
     if (pathname === '/ws') {
-      const ipKey = await ipKeyOf(clientAddr(req, this.env), this.env.RACE_ADMIN_TOKEN || 'dev');
+      const ipKey = await ipKeyOf(clientAddr(req, this.load), this.env.RACE_ADMIN_TOKEN || 'dev');
       const id = crypto.randomUUID().slice(0, 8);
       const r = this.room.open(id, { ipKey }, now);
       if (!r.ok) return json({ error: r.error }, 403, req.headers.get('origin') || '');
