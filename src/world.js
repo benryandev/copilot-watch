@@ -141,6 +141,10 @@ const carOf = p => (p.car !== null && p.car !== undefined ? { car: p.car } : {})
 export const COLOURS = ['#22d3ee', '#facc15', '#ec4899', '#3b82f6', '#f97316', '#a78bfa', '#0fb89c', '#94a3b8'];
 
 const msg = (to, m) => [to, m];
+/** A message may carry its JSON already built under WIRE (a snapshot built from per-row strings); the shell sends that. */
+export const WIRE = Symbol('wire');
+/** The text sent for message `m`: its prebuilt JSON, else JSON.stringify. The shell calls it once per distinct message. */
+export const wireOf = m => m[WIRE] ?? JSON.stringify(m);
 
 export class Room {
   /** @param {{ownerToken?: string, blocks?: Record<string, number>}} o blocks: kick blocks keyed s:<id> / i:<ipKey> → until ms */

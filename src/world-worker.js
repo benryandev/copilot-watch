@@ -1,7 +1,7 @@
 // copilot-world: the multiplayer room for the Strike ecosystem map (strikedrive.xyz).
 // Its own worker, apart from copilot-watch, so a bad deploy or a Durable Object migration here can never touch the
 // trading alerts. One Durable Object ("main") holds everyone connected; src/world.js is the logic, this file the plumbing.
-import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_IP_HEADER, offChecker } from './world.js';
+import { Room, WORLD_OFF_KEY, WORLD_IDLE_MS, WORLD_VERSION, WORLD_MAX, LOAD_IP_HEADER, offChecker, wireOf } from './world.js';
 import { RACE_ORIGINS, RACE_ADMIN_HEADER } from './race.js';
 import { safeEqual } from './telegram.js';
 export { Boards } from './boards-do.js';
@@ -149,11 +149,15 @@ export class World {
     await this.armAlarm();
   }
 
+  /** Send each [to, message]. A message object going to many sockets (a snapshot, a broadcast) is serialised once. */
   deliver(out) {
+    const seen = new Map(); // message object → its JSON, for this call only
     for (const [to, m] of out) {
       const ws = this.sockets.get(to);
       if (!ws) continue;
-      try { ws.send(JSON.stringify(m)); } catch { /* closing */ }
+      let s = seen.get(m);
+      if (s === undefined) seen.set(m, (s = wireOf(m)));
+      try { ws.send(s); } catch { /* closing */ }
     }
   }
 

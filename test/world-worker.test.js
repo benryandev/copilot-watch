@@ -190,3 +190,16 @@ test('load-test switch: x-load-ip and WORLD_LOADTEST_MAX count only with WORLD_L
   // Never deployed: the switch is not in the deploy config
   assert.doesNotMatch(readFileSync(new URL('../wrangler.world.toml', import.meta.url), 'utf8'), /WORLD_LOADTEST/);
 });
+
+test('deliver serialises each distinct message once, however many sockets it goes to (a flush at 250 was 250 stringifies of one snapshot)', async () => {
+  const w = new World(fakeCtx(), { KV: memKV(), RACE_ADMIN_TOKEN: 'x' });
+  await w.ready;
+  const socks = ['a', 'b', 'c'].map(id => { const s = fakeWs({ id }); w.sockets.set(id, s); return s; });
+  let calls = 0;
+  const snap = { t: 's', now: 1, p: [['a', 1, 2, 0, 3, 0]], toJSON() { calls++; return { t: this.t, now: this.now, p: this.p }; } };
+  const other = { t: 'n', online: 3 };
+  w.deliver([['a', snap], ['b', snap], ['c', snap], ['a', other], ['gone', snap]]);
+  assert.equal(calls, 1, 'one stringify for the one snapshot');
+  for (const s of socks) assert.deepEqual(s.sent[0], { t: 's', now: 1, p: [['a', 1, 2, 0, 3, 0]] });
+  assert.deepEqual(socks[0].sent[1], other);
+});
