@@ -139,7 +139,22 @@ export const RACE_JOIN_MS = 20_000; // from Race pressed to the grid
 export const RACE_GRID = 8; // cars on the grid
 export const RACE_GO_LEAD_MS = 3_000; // race.go goes out this long before startsAt (the 3-2-1)
 export const RACE_CLOSE_MS = 60_000; // the race closes this long after the first finisher
-export const RACE_DEAD_HEAT_MS = 100; // finishes closer than this share a position
+export const RACE_DEAD_HEAT_MS = 100; // finishes closer than this share a position (compared on the times used, below)
+// ── Race times from each driver's own page (13 Nov 2026, the owner's ruling "D") ──
+// The page sends `el`, the ms from its own release at Go to each checkpoint and to the finish, on its own clock (performance.now).
+// The room uses it when it is plausible and its own stamp (its clock since startsAt, when the message is handled) when it is not,
+// or when a page from before sends none. Plausible: a finite number, at least the track's floor for that distance, after the
+// driver's last time, no more than RACE_EL_LATE_MS after the room's stamp, and no more than RACE_EL_EARLY_MS before it. The early
+// allowance covers the driver's connection delay and the room clock's lag (on the Cloudflare runs: ping up to 440 ms at p99 under
+// load, the room's clock up to about 600 ms behind real time); the late one covers the page's start estimate, the room clock's
+// 100 ms steps and a lag that grows during the race (the room's stamp then reads short; 450 ms in 20 s while a crowd arrived). A
+// page gains nothing by claiming a slower time, so the late bound only has to catch nonsense.
+export const RACE_EL_EARLY_MS = 1200;
+export const RACE_EL_LATE_MS = 700;
+/** The time to use: the page's `el` when plausible against the room's stamp and the floor, else the room's stamp. */
+export function raceTime(el, room, floor, after = -Infinity) {
+  return typeof el === 'number' && Number.isFinite(el) && el >= floor && el > after && el <= room + RACE_EL_LATE_MS && el >= room - RACE_EL_EARLY_MS ? el : room;
+}
 export const RACE_KEEP_MS = 300_000; // a finished race is kept this long for the sheets
 export const RACE_MAX_RUN_MS = 300_000; // a race nobody finishes ends on its own this long after the start
 export const RACE_MSG_MAX_HZ = 2; // race.open/join/leave per second per socket
@@ -413,7 +428,7 @@ export class Room {
       return { ...res, out: this.withRoster(res.out) };
     }
     if (m.t === 'race.cp' || m.t === 'race.fin') {
-      const res = m.t === 'race.cp' ? this.checkpoint(id, m.i, now) : this.finish(id, m.ms, now);
+      const res = m.t === 'race.cp' ? this.checkpoint(id, m.i, now, m.el) : this.finish(id, m.ms, now, m.el);
       if (res === 'bad') return bad();
       p.bad = 0;
       return { ...res, out: this.withRoster(res.out) };
@@ -523,28 +538,32 @@ export class Room {
     return this.raceCast({ t: 'race.end', id: r.id, order: this.order(), dnf: [...r.entrants].filter(([, e]) => e.dnf).map(([id]) => id) });
   }
   /** A checkpoint from an entrant: only the next one counts; repeats and skips are ignored (lag, a backed-over gate). */
-  checkpoint(id, i, now) {
+  checkpoint(id, i, now, el) {
     const r = this.race;
     if (!r || !r.entrants.has(id)) return 'bad';
     const e = r.entrants.get(id);
     if (r.state !== 'running' || e.fin || e.dnf) return { out: [] };
     if (!Number.isInteger(i) || i !== e.cps.length + 1 || i > this.raceCps(r)) return { out: [] };
-    e.cps.push(now - r.startsAt);
+    // the floor: the checkpoint's distance from the line at the track's segment speed ceiling, which no car exceeds; from the grid
+    // a car also has to reach the line first, from a standstill, so an honest time is always above it
+    const t = raceTrack(r.track), floor = (t.checkpoints[i - 1] / t.segMaxSpeed) * 1000;
+    e.cps.push(raceTime(el, now - r.startsAt, floor, e.cps.at(-1) ?? -Infinity));
     return { out: this.raceCast({ t: 'race.pos', id: r.id, order: this.order() }), raceChanged: true };
   }
-  /** The finish line, after every checkpoint. `ms` is the lap time the car measured, for the card only; the order
-   * is by the server's receive time. The race ends at once when nobody is left on track. */
-  finish(id, ms, now) {
+  /** The finish line, after every checkpoint. `ms` is the lap time the car measured, for the card only; the order is by the
+   * time used (raceTime: the page's elapsed time when plausible, else the room's). The race ends at once when nobody is left. */
+  finish(id, ms, now, el) {
     const r = this.race;
     if (!r || !r.entrants.has(id)) return 'bad';
     const e = r.entrants.get(id);
     if (r.state !== 'running' || e.fin || e.dnf || e.cps.length < this.raceCps(r)) return { out: [] };
-    e.fin = { at: now - r.startsAt, ms: Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? Math.round(ms) : null };
+    // the floor: the track's own lap floor (the board refuses a lap under it), and from the grid a race is that lap and more
+    e.fin = { at: raceTime(el, now - r.startsAt, raceTrack(r.track).minMs, e.cps.at(-1) ?? -Infinity), ms: Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? Math.round(ms) : null };
     if (r.firstFinAt == null) r.firstFinAt = now;
     const done = [...r.entrants.values()].every(x => x.fin || x.dnf);
     return { out: done ? this.endRace(now) : this.raceCast({ t: 'race.pos', id: r.id, order: this.order() }), raceChanged: true };
   }
-  /** Running order: finishers first by the server clock, then the furthest checkpoint, earliest first; DNFs last.
+  /** Running order: finishers first by the time used, then the furthest checkpoint, earliest first; DNFs last.
    * Finishes within RACE_DEAD_HEAT_MS of the one ahead share its position. */
   order() {
     const r = this.race;
