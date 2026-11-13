@@ -1,0 +1,60 @@
+// The load tool's rules, kept apart from its sockets so the test suite can check them (test/world-load-tool.test.js).
+
+const KEY_RE = /^[0-9a-f]{16}$/;
+
+/** The address each driver's socket opens. For the load room (?room=load) the key comes from the env var LOAD_KEY, never from
+ * the command line (a key in --url would sit in shell history), and is added here. Any other address is used as given. */
+export function socketUrl(url, env = process.env) {
+  const u = new URL(url);
+  if (u.searchParams.get('room') !== 'load') return url;
+  if (u.searchParams.has('key')) throw new Error('put the load key in the env var LOAD_KEY, not in --url');
+  const k = env.LOAD_KEY;
+  if (!KEY_RE.test(k ?? '')) throw new Error('room=load needs LOAD_KEY: 16 hex from GET /load-key (admin header)');
+  u.searchParams.set('key', k);
+  return u.toString();
+}
+
+/** Local hosts always; any other only with --remote-ok. */
+export function hostAllowed(url, remoteOk) {
+  return remoteOk || ['localhost', '127.0.0.1', '::1', '[::1]'].includes(new URL(url).hostname);
+}
+
+export const MAIN_PING_P95_MS = 250; // the main room's watch socket: stop when its ping p95 passes this
+export const BUSY_MAX = 3; // a remote run starts only while the main room holds this many or fewer
+
+/** The main room's socket address on the same host: the load URL without room and key. */
+export function mainUrl(url) {
+  const u = new URL(url);
+  u.searchParams.delete('room'); u.searchParams.delete('key');
+  return u.toString();
+}
+/** GET /presence on the same host, over http(s). */
+export function presenceUrl(url) {
+  const u = new URL(url.replace(/^ws/, 'http'));
+  return `${u.protocol}//${u.host}/presence`;
+}
+/** Why a run must not start: a remote run while the main room holds more than BUSY_MAX (real visitors), unless --busy-ok. */
+export function startRefusal({ online, remote, busyOk }) {
+  if (!remote || busyOk) return null;
+  if (!Number.isFinite(online)) return 'could not read the main room\'s /presence; not starting (--busy-ok to override)';
+  return online > BUSY_MAX ? `the main room has ${online} people in it, more than ${BUSY_MAX}: run in a quiet hour (--busy-ok to override)` : null;
+}
+/** --no-main-watch is for local runs only. */
+export const mainWatchRefusal = ({ remote, noMainWatch }) => (remote && noMainWatch ? '--no-main-watch is for local runs only: a remote run always watches the main room' : null);
+
+/** Why a run stops after step `r`, or null to carry on: ping p95 over 500 ms, relay p95 over 1 s, or any server close but 1000;
+ * and on the main room's watch socket (r.main), ping p95 over 250 ms, a refusal or a close. */
+export function abortWhy(r) {
+  const why = [];
+  const m = r.main;
+  if (m) {
+    if (m.pingMs?.p95 != null && m.pingMs.p95 > MAIN_PING_P95_MS) why.push(`the main room ping p95 ${m.pingMs.p95} ms is over ${MAIN_PING_P95_MS} ms`);
+    if (m.refused) why.push('the main room refused the watch socket');
+    if (m.closed) why.push(`the main room closed the watch socket (${m.closed})`);
+  }
+  if (r.rttMs?.p95 != null && r.rttMs.p95 > 500) why.push(`ping p95 ${r.rttMs.p95} ms is over 500 ms`);
+  if (r.relayMs?.p95 != null && r.relayMs.p95 > 1000) why.push(`relay p95 ${r.relayMs.p95} ms is over 1 s`);
+  const closes = Object.entries(r.serverClosed ?? {}).filter(([k]) => k.split(' ')[0] !== '1000');
+  if (closes.length) why.push(`the server closed sockets: ${closes.map(([k, n]) => `${k} ×${n}`).join(', ')}`);
+  return why.length ? why.join('; ') : null;
+}

@@ -152,6 +152,7 @@ test('room: close broadcasts leave and count; a leaver frees their name', () => 
 });
 
 test('room: open refuses when full, over 4 per ip, or blocked', () => {
+  assert.equal(WORLD_MAX, 300, 'the room holds 300 (13 Nov 2026: a 250-driver crowd at the Enzo launch, with room to spare)');
   const r = room();
   for (let i = 0; i < WORLD_MAX; i++) assert.equal(r.open('p' + i, { ipKey: 'ip' + i }, 0).ok, true);
   assert.deepEqual(r.open('late', { ipKey: 'ipx' }, 0), { ok: false, error: 'full' });
@@ -727,9 +728,9 @@ test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no 
   assert.equal(pose(r, 'a', 520, { l: 2 }).close, 'bad');
 });
 
-test('room: the version names the deploy that relays a pose level', async () => {
+test('room: the version names the deploy (13 Nov 2026: the crowd cut and the load room)', async () => {
   const { WORLD_VERSION } = await import('../src/world.js');
-  assert.equal(WORLD_VERSION, '2026-11-11.1');
+  assert.equal(WORLD_VERSION, '2026-11-13.1');
 });
 
 // Circuito Enzo (11 Nov 2026): closed in the registry, its zone and its far corner still belong to the room
