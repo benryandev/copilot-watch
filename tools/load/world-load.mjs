@@ -47,8 +47,8 @@ const A = {
   remoteOk: flag('remote-ok'),
   noCpu: flag('no-cpu'),
   noMainWatch: flag('no-main-watch'), // local runs only: no plain socket on the main room
-  busyOk: flag('busy-ok'),
-  observer: flag('observer'), // one more socket in the load room for the whole run, steps and gaps, that reports any close // start a remote run although the main room holds more than 3
+  busyOk: flag('busy-ok'), // start a remote run although the main room holds more than 3
+  observer: flag('observer'), // one more socket in the load room for the whole run, steps and gaps, that reports any close
 };
 const STEPS = (A.steps ? A.steps.split(',').map(Number) : [A.drivers]).filter(n => Number.isInteger(n) && n > 0);
 if (!STEPS.length || STEPS.some(n => n > 1000)) { console.error('drivers: 1 to 1000'); process.exit(2); }
