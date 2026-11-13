@@ -12,11 +12,14 @@
 // "test"). In the load room each driver names its address in x-load-ip, so one machine may hold hundreds of sockets.
 // Any host but localhost / 127.0.0.1 / ::1 is refused unless --remote-ok is given. A run stops at the first step where ping
 // p95 passes 500 ms, relay p95 passes 1 s, or the server closes a socket with any code but 1000, and says why.
+// The load room is closed by default: open it first with POST /load-open (admin). Throughout a run one plain socket on the
+// main room pings every second; the run stops when its ping p95 passes 250 ms or it is refused or closed (--no-main-watch:
+// local runs only). A remote run will not start while the main room holds more than 3 people unless --busy-ok.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { socketUrl, hostAllowed, abortWhy } from './world-load-lib.mjs';
+import { socketUrl, hostAllowed, abortWhy, mainUrl, presenceUrl, startRefusal, mainWatchRefusal } from './world-load-lib.mjs';
 import { randomBytes } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
@@ -41,6 +44,8 @@ const A = {
   bench: flag('bench'),
   remoteOk: flag('remote-ok'),
   noCpu: flag('no-cpu'),
+  noMainWatch: flag('no-main-watch'), // local runs only: no plain socket on the main room
+  busyOk: flag('busy-ok'), // start a remote run although the main room holds more than 3
 };
 const STEPS = (A.steps ? A.steps.split(',').map(Number) : [A.drivers]).filter(n => Number.isInteger(n) && n > 0);
 if (!STEPS.length || STEPS.some(n => n > 1000)) { console.error('drivers: 1 to 1000'); process.exit(2); }
@@ -58,7 +63,7 @@ async function bench() {
   const rows = [];
   for (const n of STEPS) {
     const room = new Room({ max: n + 1 });
-    for (let i = 0; i < n; i++) { room.open('d' + i, { ipKey: 'k' + i }, 0); room.onMessage('d' + i, JSON.stringify({ t: 'hi', v: 1, name: 'Load ' + i, zone: 'hub', raceTracks: true }), 0); }
+    for (let i = 0; i < n; i++) { room.open('d' + i, { ipKey: 'k' + i }, 0); room.onMessage('d' + i, JSON.stringify({ t: 'hi', v: 1, name: 'Load ' + i, zone: 'hub', raceTracks: true, near: true }), 0); }
     let t = 1000;
     const pose = (i, k) => { const p = LINE.p[(Math.floor((i / n) * LINE.p.length) + k * 2) % LINE.p.length]; return JSON.stringify({ t: 'p', x: p[0], z: p[1], h: p[2], s: p[3] }); }; // spread evenly round the lap, 2 points (4 m) a flush
     const flushes = [], sers = [];
@@ -121,7 +126,7 @@ function makeDriver(i, n, run) {
     d.ws = ws;
     ws.addEventListener('open', () => {
       d.opened = true; run.opened++;
-      send({ t: 'hi', v: 1, name: d.name, zone: A.zone, device: d.device, raceTracks: true });
+      send({ t: 'hi', v: 1, name: d.name, zone: A.zone, device: d.device, raceTracks: true, near: true }); // as the page's hiMessage()
     });
     ws.addEventListener('message', ev => {
       const now = performance.now(), raw = String(ev.data);
@@ -168,6 +173,26 @@ function probe(d, headers, run) {
   req.end();
 }
 
+// ---------- the main room's watch: one plain socket (no key, no x-load-ip, no hi) pinging every second ----------
+// Real visitors are in the main room; this is the run's view of them. Its pings are per step; a refusal or a close stops the run.
+function mainWatch() {
+  const w = { rtt: [], refused: false, closed: null, opened: false, stopping: false };
+  const ws = new WebSocket(mainUrl(A.url), { headers: { origin: A.origin, 'user-agent': 'world-load main watch' } });
+  let timer = null;
+  ws.addEventListener('open', () => { w.opened = true; timer = setInterval(() => { try { ws.send(JSON.stringify({ t: 'ping', echo: performance.now() })); } catch { /* closing */ } }, 1000); });
+  ws.addEventListener('message', ev => { try { const m = JSON.parse(String(ev.data)); if (m.t === 'pong') w.rtt.push({ at: performance.now(), ms: performance.now() - Number(m.echo) }); } catch { /* not json */ } });
+  ws.addEventListener('close', ev => { clearInterval(timer); if (w.stopping) return; if (!w.opened) w.refused = true; else w.closed = `${ev.code} ${ev.reason || ''}`.trim(); });
+  ws.addEventListener('error', () => {});
+  w.since = t0 => { const xs = w.rtt.filter(r => r.at >= t0).map(r => r.ms); return { n: xs.length, p50: r1(pct(xs, 0.5)), p95: r1(pct(xs, 0.95)), max: r1(pct(xs, 1)) }; };
+  w.bad = t0 => { if (w.refused || w.closed) return true; const p = w.since(t0); return p.n >= 5 && p.p95 > 250; };
+  w.stop = () => { w.stopping = true; clearInterval(timer); try { ws.close(1000, 'done'); } catch { /* gone */ } };
+  return w;
+}
+let WATCH = null;
+async function presence() {
+  try { const r = await fetch(presenceUrl(A.url), { headers: { origin: A.origin } }); return (await r.json()).online ?? null; } catch { return null; }
+}
+
 // ---------- one step ----------
 async function step(n) {
   const run = { drivers: n, opened: 0, joined: 0, refused: [], refusedPending: 0, serverClosed: {}, errs: {}, types: {}, sentMsgs: 0, poses: 0, recvMsgs: 0, recvBytes: 0,
@@ -183,7 +208,7 @@ async function step(n) {
   const liveTimer = setInterval(() => { run.bucket().live = live(); }, 1000);
   for (let i = 0; i < n; i++) { drivers[i].start(); await sleep((A.ramp * 1000) / n); }
   const steadyAt = performance.now(), steady0 = { msgs: run.recvMsgs, bytes: run.recvBytes, sent: run.sentMsgs }, cpuSteady0 = A.noCpu ? null : workerdCpuSeconds();
-  await sleep(A.duration * 1000);
+  for (let s = 0; s < A.duration; s++) { await sleep(1000); if (WATCH?.bad(t0)) break; } // the main room suffering ends the step at once
   const steadyS = (performance.now() - steadyAt) / 1000, liveEnd = live();
   const steady = { msgs: run.recvMsgs - steady0.msgs, bytes: run.recvBytes - steady0.bytes, sent: run.sentMsgs - steady0.sent };
   const cpu1 = A.noCpu ? null : workerdCpuSeconds();
@@ -213,6 +238,7 @@ async function step(n) {
       rttP50: r1(pct(b.rtt, 0.5)), rttP95: r1(pct(b.rtt, 0.95)), relayP50: r1(pct(b.relay, 0.5)), relayP95: r1(pct(b.relay, 0.95)) })),
     cpuSeries: cpuSamples.map((c, i) => (i ? { t: r1(c.t), cores: r2(c.sec - cpuSamples[i - 1].sec) } : null)).filter(Boolean),
   };
+  res.main = WATCH ? { pingMs: WATCH.since(t0), refused: WATCH.refused, closed: WATCH.closed } : null;
   if (res.loadGenLoopLagMs.p99 > 50) res.warning = 'the load generator itself lagged (event-loop p99 > 50 ms): latencies are inflated by this machine, not only the room';
   return res;
 }
@@ -225,6 +251,14 @@ async function main() {
   if (!hostAllowed(A.url, A.remoteOk)) { console.error(`refusing ${host}: local only without --remote-ok (a production run needs the owner's go)`); process.exit(2); }
   try { WS_URL = socketUrl(A.url); } catch (e) { console.error(e.message); process.exit(2); }
   LOAD_ROOM = new URL(A.url).searchParams.get('room') === 'load';
+  const remote = !hostAllowed(A.url, false);
+  const noWatch = mainWatchRefusal({ remote, noMainWatch: A.noMainWatch });
+  if (noWatch) { console.error(noWatch); process.exit(2); }
+  const mainBefore = await presence();
+  const busy = startRefusal({ online: mainBefore, remote, busyOk: A.busyOk });
+  if (busy) { console.error(busy); process.exit(2); }
+  console.log(`main room /presence before: ${mainBefore}`);
+  if (LOAD_ROOM && !A.noMainWatch) { WATCH = mainWatch(); await sleep(1500); if (WATCH.refused) { console.error('the main room refused the watch socket; not starting'); process.exit(2); } }
   console.log(`world-load: ${A.url}${LOAD_ROOM ? ' (key from LOAD_KEY)' : ''}, steps ${STEPS.join(', ')}, ramp ${A.ramp} s, steady ${A.duration} s, poses every ${A.sendMs} ms, pings every ${A.pingMs} ms, ${LOAD_ROOM ? 'x-load-ip on' : 'the main room: one address for all'}; lap ${LINE.len} m modelled ${LINE.lapS} s`);
   const results = [];
   let stopped = null;
@@ -234,14 +268,18 @@ async function main() {
     results.push(r);
     console.log(`\n${r.drivers} drivers: joined ${r.joined}, live at end ${r.liveAtEnd}, refused ${r.refused} ${JSON.stringify(r.refusedBy)}, server closed ${JSON.stringify(r.serverClosed)}`);
     console.log(`  rtt ms p50/p95/p99/max ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max}; relay ${r.relayMs.p50}/${r.relayMs.p95}/${r.relayMs.p99}/${r.relayMs.max}; own poses back ${r.ownPoseReturn}`);
+    if (r.main) console.log(`  main room watch: ping p50/p95/max ${r.main.pingMs.p50}/${r.main.pingMs.p95}/${r.main.pingMs.max} ms (${r.main.pingMs.n})${r.main.refused ? ', REFUSED' : ''}${r.main.closed ? `, CLOSED ${r.main.closed}` : ''}`);
     console.log(`  per client ${r.perClientPerSec.msgs} msg/s ${r.perClientPerSec.kbytes} KB/s; rows per snapshot ${r.rowsPerSnapshot}; room in ${r.roomPerSec.inbound}/s out ${r.roomPerSec.outbound}/s (${r.roomPerSec.outboundMB} MB/s); workerd ${JSON.stringify(r.workerdCpu)}; generator lag p99 ${r.loadGenLoopLagMs.p99} ms${r.warning ? ' WARNING' : ''}`);
     const why = abortWhy(r);
     if (why) { stopped = { afterStep: r.drivers, why }; console.log(`\nSTOPPED after the ${r.drivers}-driver step: ${why}`); break; }
   }
-  console.log('\n| drivers | joined | refused | server closed | rtt p50/p95/p99/max ms | relay p50/p95 ms | msg/s per client | KB/s per client | rows per snapshot | room in/out msg/s | workerd cores |');
-  console.log('|---|---|---|---|---|---|---|---|---|---|---|');
-  for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.rowsPerSnapshot} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
-  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, stopped, results };
+  WATCH?.stop();
+  const mainAfter = await presence();
+  console.log(`\nmain room /presence before ${mainBefore}, after ${mainAfter}`);
+  console.log('\n| drivers | joined | refused | server closed | rtt p50/p95/p99/max ms | relay p50/p95 ms | main ping p50/p95 ms | msg/s per client | KB/s per client | rows per snapshot | room in/out msg/s | workerd cores |');
+  console.log('|---|---|---|---|---|---|---|---|---|---|---|---|');
+  for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.main ? `${r.main.pingMs.p50}/${r.main.pingMs.p95}` : '-'} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.rowsPerSnapshot} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
+  const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, mainPresence: { before: mainBefore, after: mainAfter }, stopped, results };
   if (A.out) { writeFileSync(A.out, JSON.stringify(report, null, 2)); console.log(`\nwritten ${A.out}`); }
   if (stopped) process.exitCode = 3;
 }
