@@ -62,11 +62,11 @@ test('checkpoints count per track: a Lagoon race needs 11 to finish, a RealFi ra
   for (const [track, n] of [['lagoon-v2', 11], ['realfi-v1', 5]]) {
     assert.equal(RACE_TRACKS[track].checkpoints.length, n);
     const r = running(track);
-    for (let i = 1; i <= n - 1; i++) send(r, 'p0', { t: 'race.cp', i }, 21_000 + i * 100);
-    assert.deepEqual(send(r, 'p0', { t: 'race.fin', ms: 30_000 }, 40_000).out, [], `${track}: a checkpoint short, no finish`);
-    assert.equal(send(r, 'p0', { t: 'race.cp', i: n }, 41_000).out.length, 2);
-    assert.deepEqual(send(r, 'p0', { t: 'race.cp', i: n + 1 }, 41_500).out, [], `${track}: no checkpoint past the last`);
-    const f = send(r, 'p0', { t: 'race.fin', ms: 30_000 }, 42_000);
+    for (let i = 1; i <= n - 1; i++) send(r, 'p0', { t: 'race.cp', i }, 40_000 + i * 100); // past each floor from the grid (review RT-I1)
+    assert.deepEqual(send(r, 'p0', { t: 'race.fin', ms: 30_000 }, 50_000).out, [], `${track}: a checkpoint short, no finish`);
+    assert.equal(send(r, 'p0', { t: 'race.cp', i: n }, 51_000).out.length, 2);
+    assert.deepEqual(send(r, 'p0', { t: 'race.cp', i: n + 1 }, 51_500).out, [], `${track}: no checkpoint past the last`);
+    const f = send(r, 'p0', { t: 'race.fin', ms: 30_000 }, 52_000);
     assert.equal(r.race.entrants.get('p0').fin.ms, 30_000, `${track}: finished`);
     assert.equal(to(f.out, 'p1').find(m => m.t === 'race.pos').order[0].cp, n);
   }
@@ -112,8 +112,8 @@ test('raceState/restoreRace keep the track; a stored race with no track is RealF
   assert.equal(snap.track, 'lagoon-v2');
   const r2 = room(); hi(r2, 'p0', 'P0'); hi(r2, 'p1', 'P1'); r2.restoreRace(snap, 30_000);
   assert.equal(r2.race.track, 'lagoon-v2');
-  for (let i = 1; i <= 11; i++) send(r2, 'p0', { t: 'race.cp', i }, 30_000 + i);
-  send(r2, 'p0', { t: 'race.fin', ms: 30_000 }, 31_000);
+  for (let i = 1; i <= 11; i++) send(r2, 'p0', { t: 'race.cp', i }, 45_000 + i); // past each floor from the grid
+  send(r2, 'p0', { t: 'race.fin', ms: 30_000 }, 55_000);
   assert.ok(r2.race.entrants.get('p0').fin, 'the restored Lagoon race still counts 11');
   const late = to(hi(r2, 'c', 'C', 32_000).out, 'c').find(m => m.t === 'ok'); assert.equal(late.race.track, 'lagoon-v2');
   const { track, ...noTrack } = snap; // a race stored before this deploy

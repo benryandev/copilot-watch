@@ -3,7 +3,7 @@
 import { cleanName, parseDevice } from './race.js';
 import { raceTrack, TRACK_IDS } from './race-tracks.js';
 
-export const WORLD_VERSION = '2026-11-13.3'; // bumped on deploy so /presence shows which code the room runs
+export const WORLD_VERSION = '2026-11-13.4'; // bumped on deploy so /presence shows which code the room runs
 export const WORLD_OFF_KEY = 'world:off'; // any value under this KV key pauses new connections and closes live ones
 export const WORLD_OFF_TTL_MS = 30_000; // how long the room trusts its last read of the kill switch
 
@@ -139,7 +139,40 @@ export const RACE_JOIN_MS = 20_000; // from Race pressed to the grid
 export const RACE_GRID = 8; // cars on the grid
 export const RACE_GO_LEAD_MS = 3_000; // race.go goes out this long before startsAt (the 3-2-1)
 export const RACE_CLOSE_MS = 60_000; // the race closes this long after the first finisher
-export const RACE_DEAD_HEAT_MS = 100; // finishes closer than this share a position
+export const RACE_DEAD_HEAT_MS = 100; // finishes closer than this share a position (compared on the times used, below)
+// ── Race times from each driver's own page (13 Nov 2026, the owner's ruling "D") ──
+// The page sends `el`, the ms from its own release at Go to each checkpoint and to the finish, on its own clock (performance.now).
+// The room uses it when it is plausible and its own stamp (its clock since startsAt, when the message is handled) when it is not,
+// or when a page from before sends none. Plausible: a finite number, at least the track's floor for that distance, after the
+// driver's last time, no more than RACE_EL_LATE_MS after the room's stamp, and no more than RACE_EL_EARLY_MS before it. The early
+// allowance covers the driver's connection delay and the room clock's lag (on the Cloudflare runs: ping up to 440 ms at p99 under
+// load, the room's clock up to about 600 ms behind real time); the late one covers the page's start estimate, the room clock's
+// 100 ms steps and a lag that grows during the race (the room's stamp then reads short; 450 ms in 20 s while a crowd arrived). A
+// page gains nothing by claiming a slower time, so the late bound only has to catch nonsense.
+// Round two (13 Nov 2026, review): RACE_EL_EARLY_MS is now the cap. Each driver's own early allowance is what the room measured
+// of it: its worst round trip in the last RACE_MEASURE_MS (the page's ping carries the last pong's `now` and how long it held it,
+// so the room times the loop on its own clock, its queue included) plus the room's own worst lag in that window (its snapshot timer
+// running late), plus RACE_EL_MARGIN_MS for the page's clock estimate and its frames at release and at the gate. A page can make its
+// round trip look longer by holding its pings, never shorter, so against a page built to cheat the cap is the bound; against
+// everyone else, the measurement is.
+export const RACE_EL_EARLY_MS = 1200;
+export const RACE_EL_LATE_MS = 700;
+export const RACE_EL_MARGIN_MS = 150;
+export const RACE_MEASURE_MS = 30_000;
+/** Whether the page's `el` is plausible: a finite number at or above the floor, after the driver's last time, and within the
+ * allowances of the room's stamp (`early`, the driver's own, defaults to the cap). */
+export function raceElOk(el, room, floor, after = -Infinity, early = RACE_EL_EARLY_MS) {
+  return typeof el === 'number' && Number.isFinite(el) && el >= floor && el > after && el <= room + RACE_EL_LATE_MS && el >= room - early;
+}
+/** Whether a gate or finish is refused for its floor (re-check R2-3): only when there is no plausible page time and the room's
+ * stamp plus the driver's allowance (the cap for a page that sent no time) is under the floor too. */
+export function raceBelowFloor(page, el, room, floor, early) {
+  return !page && room + (typeof el === 'number' && Number.isFinite(el) ? early : RACE_EL_EARLY_MS) < floor;
+}
+/** The time to use: the page's `el` when plausible, else the room's stamp. */
+export function raceTime(el, room, floor, after = -Infinity, early = RACE_EL_EARLY_MS) {
+  return raceElOk(el, room, floor, after, early) ? el : room;
+}
 export const RACE_KEEP_MS = 300_000; // a finished race is kept this long for the sheets
 export const RACE_MAX_RUN_MS = 300_000; // a race nobody finishes ends on its own this long after the start
 export const RACE_MSG_MAX_HZ = 2; // race.open/join/leave per second per socket
@@ -241,14 +274,14 @@ export class Room {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
     if (this.players.size >= this.max) return { ok: false, error: 'full' };
-    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, pose: null, times: [], tokens: WORLD_POSE_BURST, tokensAt: now, pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
+    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, others: true, views: [], pose: null, times: [], tokens: WORLD_POSE_BURST, tokensAt: now, pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }
 
   /** What the shell stores on the socket so the roster survives hibernation. */
   attachment(id) {
     const p = this.players.get(id);
-    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}), ...(p.batch ? { bt: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
+    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}), ...(p.batch ? { bt: 1 } : {}), ...(p.others === false ? { oh: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
   }
 
   /** Rebuild joined players from stored attachments after a wake-up. */
@@ -256,7 +289,7 @@ export class Room {
     for (const e of entries) {
       if (!e?.id) continue;
       // Last heard is what the attachment says (refreshed every 30 s of messages), else when it joined: a wake-up must not make a dead socket look alive
-      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, batch: e.bt === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
+      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, batch: e.bt === 1, others: e.oh !== 1, views: [], pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
       this.colourN++;
     }
   }
@@ -361,6 +394,7 @@ export class Room {
       p.raceTracks = m.raceTracks === true; // a page that sends race.open with its track and can drive to any race track
       p.nearOk = m.near === true; // a page that puts away the cars named in a snapshot's o: it may get the crowd's cut
       p.batch = m.batch === true; // a page that reads the roster frame: it gets joins and leaves gathered, once per flush
+      p.others = m.others !== false; // a page hiding other drivers gets no pose snapshots (13 Nov 2026); its own car is still sent
       p.joined = true; p.bad = 0;
       const peers = this.joined().filter(o => o !== p).map(o => this.peerView(o));
       const race = this.race && this.race.state !== 'done' && this.seesRace(p, this.race) ? { ...this.raceView(), t: undefined, state: this.race.state, order: this.order() } : null;
@@ -371,7 +405,19 @@ export class Room {
       if (dupRace) res.raceChanged = true;
       return res;
     }
-    if (m.t === 'ping') return over(p.pings, WORLD_PING_MAX_HZ) ? flooded() : { out: [msg(id, { t: 'pong', now, echo: m.echo })] };
+    if (m.t === 'ping') {
+      if (over(p.pings, WORLD_PING_MAX_HZ)) return flooded();
+      // the round trip on the room's own clock: from the pong it sent (`back`, checked against the one it did send) to this ping,
+      // less the time the page says it held it; a forged or negative one measures nothing
+      const held = m.held;
+      if (p.pongAt != null && m.back === p.pongAt && typeof held === 'number' && Number.isFinite(held) && held >= 0) {
+        const rtt = now - m.back - held;
+        if (rtt >= 0 && rtt <= 10_000) (p.rtts ||= []).push([now, rtt]);
+        if (p.rtts?.length > 8) p.rtts.shift();
+      }
+      p.pongAt = now;
+      return { out: [msg(id, { t: 'pong', now, echo: m.echo })] };
+    }
     if (!p.joined) return bad();
     if (m.t === 'p') {
       const pose = parsePose(m);
@@ -387,6 +433,7 @@ export class Room {
       p.pose = pose;
       this.dirty.add(id);
       const wait = WORLD_SNAPSHOT_MS - (now - this.lastSnap);
+      if (wait > 0 && this.flushDue == null) this.flushDue = now + wait; // when the held snapshot should go: how late it goes is the room's lag
       return wait <= 0 ? this.flush(now) : { out: [], flushIn: wait };
     }
     if (m.t === 'name') {
@@ -399,6 +446,13 @@ export class Room {
       const asked = typeof m.name === 'string' ? m.name.slice(0, 40) : '';
       const named = pick.reason ? { t: 'named', name: p.name, reason: pick.reason, asked } : { t: 'named', name: p.name };
       return { out: [msg(id, named), ...this.broadcast({ t: 'rename', id, name: p.name }, id)] };
+    }
+    if (m.t === 'others') { // show or hide other drivers without reconnecting
+      if (typeof m.show !== 'boolean') return bad();
+      p.bad = 0;
+      if (m.show && !p.others) p.nearSet = null; // shown again: its first cut names every car outside it, as on joining
+      p.others = m.show; // the latest always wins (review H-1): a toggle over the rate still sets the state, it only counts toward a flood
+      return over(p.views ||= [], 2) ? flooded() : { out: [] };
     }
     if (m.t === 'emote') {
       if (!Number.isInteger(m.e) || m.e < 0 || m.e >= EMOTE_COUNT) return bad();
@@ -413,7 +467,7 @@ export class Room {
       return { ...res, out: this.withRoster(res.out) };
     }
     if (m.t === 'race.cp' || m.t === 'race.fin') {
-      const res = m.t === 'race.cp' ? this.checkpoint(id, m.i, now) : this.finish(id, m.ms, now);
+      const res = m.t === 'race.cp' ? this.checkpoint(id, m.i, now, m.el) : this.finish(id, m.ms, now, m.el);
       if (res === 'bad') return bad();
       p.bad = 0;
       return { ...res, out: this.withRoster(res.out) };
@@ -522,34 +576,66 @@ export class Room {
     for (const e of r.entrants.values()) if (!e.fin) e.dnf = true;
     return this.raceCast({ t: 'race.end', id: r.id, order: this.order(), dnf: [...r.entrants].filter(([, e]) => e.dnf).map(([id]) => id) });
   }
+  /** The room's lag: how late its own snapshot timer ran, kept for RACE_MEASURE_MS. */
+  noteLag(now, ms) {
+    (this.lags ||= []).push([now, ms]);
+    while (this.lags.length && now - this.lags[0][0] > RACE_MEASURE_MS) this.lags.shift();
+  }
+  /** A driver's early allowance: its worst measured round trip and the room's worst lag in the last RACE_MEASURE_MS, plus the
+   * margin, capped at RACE_EL_EARLY_MS; the cap when nothing of it was measured. */
+  raceAllowance(id, now) {
+    const rtts = (this.players.get(id)?.rtts ?? []).filter(([t]) => now - t <= RACE_MEASURE_MS);
+    if (!rtts.length) return RACE_EL_EARLY_MS;
+    const lag = (this.lags ?? []).filter(([t]) => now - t <= RACE_MEASURE_MS).reduce((m, [, v]) => Math.max(m, v), 0);
+    return Math.min(RACE_EL_EARLY_MS, Math.max(...rtts.map(([, v]) => v)) + lag + RACE_EL_MARGIN_MS);
+  }
   /** A checkpoint from an entrant: only the next one counts; repeats and skips are ignored (lag, a backed-over gate). */
-  checkpoint(id, i, now) {
+  checkpoint(id, i, now, el) {
     const r = this.race;
     if (!r || !r.entrants.has(id)) return 'bad';
     const e = r.entrants.get(id);
     if (r.state !== 'running' || e.fin || e.dnf) return { out: [] };
     if (!Number.isInteger(i) || i !== e.cps.length + 1 || i > this.raceCps(r)) return { out: [] };
-    e.cps.push(now - r.startsAt);
+    // the floor: the checkpoint's distance from the line at the track's segment speed ceiling, which no car exceeds; from the grid
+    // a car also has to reach the line first, from a standstill, so an honest time is always above it
+    const t = raceTrack(r.track), floor = (t.checkpoints[i - 1] / t.segMaxSpeed) * 1000;
+    const room = now - r.startsAt, early = this.raceAllowance(id, now), page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, early);
+    // review RT-I1: a gate under the floor is refused, as an out-of-order one is (the registry holds no gate positions, so the room
+    // cannot check where the car is); refused only when no plausible page time clears it and neither does the room's stamp plus
+    // the driver's allowance (re-check R2-3: a stamp read short by the room's lag must not strand an honest driver)
+    if (raceBelowFloor(page, el, room, floor, early)) return { out: [] };
+    e.cps.push(page ? el : room); (e.cpsRoom ||= []).push(room); e.page = (e.page ?? true) && page;
     return { out: this.raceCast({ t: 'race.pos', id: r.id, order: this.order() }), raceChanged: true };
   }
-  /** The finish line, after every checkpoint. `ms` is the lap time the car measured, for the card only; the order
-   * is by the server's receive time. The race ends at once when nobody is left on track. */
-  finish(id, ms, now) {
+  /** The finish line, after every checkpoint. `ms` is the lap time the car measured, for the card only; the order is by the
+   * time used (raceTime: the page's elapsed time when plausible, else the room's). The race ends at once when nobody is left. */
+  finish(id, ms, now, el) {
     const r = this.race;
     if (!r || !r.entrants.has(id)) return 'bad';
     const e = r.entrants.get(id);
     if (r.state !== 'running' || e.fin || e.dnf || e.cps.length < this.raceCps(r)) return { out: [] };
-    e.fin = { at: now - r.startsAt, ms: Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? Math.round(ms) : null };
+    // the floor: the track's own lap floor (the board refuses a lap under it), and from the grid a race is that lap and more;
+    // a finish under it by either clock is refused (review RT-I1)
+    const floor = raceTrack(r.track).minMs, room = now - r.startsAt, early = this.raceAllowance(id, now);
+    const page = raceElOk(el, room, floor, e.cps.at(-1) ?? -Infinity, early);
+    if (raceBelowFloor(page, el, room, floor, early)) return { out: [] };
+    e.fin = { at: page ? el : room, room, ms: Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? Math.round(ms) : null };
+    e.page = (e.page ?? true) && page;
     if (r.firstFinAt == null) r.firstFinAt = now;
     const done = [...r.entrants.values()].every(x => x.fin || x.dnf);
     return { out: done ? this.endRace(now) : this.raceCast({ t: 'race.pos', id: r.id, order: this.order() }), raceChanged: true };
   }
-  /** Running order: finishers first by the server clock, then the furthest checkpoint, earliest first; DNFs last.
+  /** Running order: finishers first by the time used, then the furthest checkpoint, earliest first; DNFs last.
    * Finishes within RACE_DEAD_HEAT_MS of the one ahead share its position. */
   order() {
     const r = this.race;
     if (!r) return [];
-    const rows = [...r.entrants].map(([id, e]) => ({ id, name: this.players.get(id)?.name ?? e.name, cp: e.cps.length, at: e.fin ? e.fin.at : (e.cps.at(-1) ?? null), ms: e.fin?.ms ?? null, fin: !!e.fin, dnf: e.dnf, slot: e.slot }));
+    // page times only when every racer still in it that has a time gave a plausible page time for each one; else the room's
+    // stamps for everyone, so nobody is favoured by another's connection (review RT-M3). A race stored before keeps its times.
+    const live = [...r.entrants.values()].filter(e => !e.dnf && (e.cps.length || e.fin));
+    const byPage = live.every(e => e.page !== false);
+    const roomOf = e => (e.fin ? (e.fin.room ?? e.fin.at) : (e.cpsRoom?.at(-1) ?? e.cps.at(-1) ?? null));
+    const rows = [...r.entrants].map(([id, e]) => ({ id, name: this.players.get(id)?.name ?? e.name, cp: e.cps.length, at: byPage ? (e.fin ? e.fin.at : (e.cps.at(-1) ?? null)) : roomOf(e), ms: e.fin?.ms ?? null, fin: !!e.fin, dnf: e.dnf, slot: e.slot }));
     rows.sort((a, b) => (a.dnf - b.dnf) || (b.fin - a.fin) || (a.fin ? a.at - b.at : (b.cp - a.cp) || ((a.at ?? Infinity) - (b.at ?? Infinity)) || (a.slot - b.slot)));
     let lead = null; // the first finisher of the current dead-heat group
     rows.forEach((x, i) => {
@@ -563,6 +649,7 @@ export class Room {
    * The movers are grouped by zone in one pass over `dirty`; nothing per zone is kept between flushes. In a zone with more
    * than WORLD_NEAR_FROM movers (players with a pose) each recipient gets its own cut instead (nearSnap). */
   flush(now) {
+    if (this.flushDue != null) { this.noteLag(now, Math.max(0, now - this.flushDue)); this.flushDue = null; }
     const churn = this.churnOut(now);
     if (!this.dirty.size) return { out: churn };
     const snaps = new Map(); // zone → { t: 's', now, p }
@@ -588,7 +675,7 @@ export class Room {
     const out = [];
     out.push(...churn);
     for (const o of this.players.values()) {
-      const s = o.joined && snaps.get(o.zone);
+      const s = o.joined && o.others !== false && snaps.get(o.zone); // a page hiding other drivers gets no snapshots at all
       if (!s) continue;
       if (!o.nearOk || !this.crowded.has(o.zone)) { o.nearSet = null; out.push(msg(o.id, s)); continue; }
       let c = crowd.get(o.zone);
