@@ -739,7 +739,7 @@ test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no 
 
 test('room: the version names the deploy (13 Nov 2026: the gate read, the pose age)', async () => {
   const { WORLD_VERSION } = await import('../src/world.js');
-  assert.equal(WORLD_VERSION, '2026-11-13.4');
+  assert.equal(WORLD_VERSION, '2026-11-13.5');
 });
 
 // Circuito Enzo (11 Nov 2026): closed in the registry, its zone and its far corner still belong to the room

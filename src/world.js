@@ -3,7 +3,7 @@
 import { cleanName, parseDevice } from './race.js';
 import { raceTrack, TRACK_IDS } from './race-tracks.js';
 
-export const WORLD_VERSION = '2026-11-13.4'; // bumped on deploy so /presence shows which code the room runs
+export const WORLD_VERSION = '2026-11-13.5'; // bumped on deploy so /presence shows which code the room runs
 export const WORLD_OFF_KEY = 'world:off'; // any value under this KV key pauses new connections and closes live ones
 export const WORLD_OFF_TTL_MS = 30_000; // how long the room trusts its last read of the kill switch
 
@@ -132,6 +132,10 @@ export const WORLD_PING_MAX_HZ = 2;
 export const WORLD_FLOOD_MAX = 100; // frames dropped for rate inside 10 s before the socket is closed as a flood
 export const WORLD_FLOOD_WINDOW_MS = 10_000;
 export const WORLD_FLOOD_BLOCK_MS = 60_000; // a flooder's address is refused for this long
+/** How far the alarm's scheduled time may lead the room's clock (13 Nov 2026, review OG-I1): Date.now() in a busy object moves only
+ * between events and ran about 0.5 s behind real time at 250 drivers (review R-I1); 1 s covers twice that. Kept here because the
+ * worker's main module may export only functions and classes. */
+export const WORLD_ALARM_LEAD_MS = 1000;
 export const WORLD_IDLE_MS = 60_000; // nothing heard for this long (the client beats once a second): the socket is dead, drop it
 // District colours from the map (content.js), minus the player's own hub green, so your car is always the green one.
 // ── Live races (stage two) ──
