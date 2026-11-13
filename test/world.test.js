@@ -362,7 +362,8 @@ const raceOf = (n, now = 0) => { const r = room(); for (let i = 0; i < n; i++) h
 const running = (n) => { const r = raceOf(n); r.timers(17_000); r.timers(20_000); return r; };
 const cp = (r, id, i, now) => raceMsg(r, id, { t: 'race.cp', i }, now);
 const fin = (r, id, ms, now) => raceMsg(r, id, { t: 'race.fin', ms }, now);
-const lapTo = (r, id, upTo, from) => { for (let i = 1; i <= upTo; i++) cp(r, id, i, from + i * 1000); };
+// each checkpoint after its floor from the grid (distance at segMaxSpeed, review RT-I1): 16 s on, then a second apart
+const lapTo = (r, id, upTo, from) => { for (let i = 1; i <= upTo; i++) cp(r, id, i, from + 15_000 + i * 1000); };
 
 test('race timers: alone at go time cancels with "Nobody joined"; two entrants get race.go 3 s before startsAt', () => {
   const alone = raceOf(1);
@@ -382,12 +383,13 @@ test('race: checkpoints count only in order and only while running; a repeat or 
   const r = raceOf(2);
   assert.equal(cp(r, 'p0', 1, 5000).out.length, 0, 'before Go: ignored'); assert.equal(r.players.get('p0').bad, 0);
   r.timers(17_000); r.timers(20_000);
-  const a = cp(r, 'p0', 1, 25_000);
+  assert.equal(cp(r, 'p0', 1, 25_000).out.length, 0, 'under its floor from the grid (5.9 s on the Raceway): ignored');
+  const a = cp(r, 'p0', 1, 26_000);
   const pos = to(a.out, 'p1').find(m => m.t === 'race.pos');
-  assert.deepEqual(pos.order.find(o => o.id === 'p0'), { id: 'p0', name: 'P0', cp: 1, at: 5000, ms: null, fin: false, dnf: false, pos: 1 });
-  assert.equal(cp(r, 'p0', 1, 25_500).out.length, 0, 'repeat'); assert.equal(cp(r, 'p0', 3, 26_000).out.length, 0, 'skip');
+  assert.deepEqual(pos.order.find(o => o.id === 'p0'), { id: 'p0', name: 'P0', cp: 1, at: 6000, ms: null, fin: false, dnf: false, pos: 1 });
+  assert.equal(cp(r, 'p0', 1, 26_500).out.length, 0, 'repeat'); assert.equal(cp(r, 'p0', 3, 27_000).out.length, 0, 'skip');
   assert.equal(r.players.get('p0').bad, 0);
-  assert.equal(cp(r, 'p0', 2, 27_000).out.length, 2); assert.equal(r.race.entrants.get('p0').cps.length, 2);
+  assert.equal(cp(r, 'p0', 2, 29_000).out.length, 2); assert.equal(r.race.entrants.get('p0').cps.length, 2);
 });
 
 test('race: a non-entrant\'s cp or fin is a bad frame (a spectator who arrived mid-race too)', () => {
@@ -437,7 +439,7 @@ test('race: raceState() round-trips through restoreRace() with entrants, slots, 
   r2.restoreRace(snap);
   assert.equal(r2.race.id, r.race.id); assert.equal(r2.race.state, 'running'); assert.equal(r2.race.startsAt, 20_000);
   assert.deepEqual(r2.grid(), r.grid()); assert.deepEqual(r2.order(), r.order()); assert.equal(r2.due(), r.due());
-  assert.deepEqual(cp(r2, 'p1', 3, 30_000).out.length, 3, 'the restored race takes the next checkpoint');
+  assert.deepEqual(cp(r2, 'p1', 3, 40_000).out.length, 3, 'the restored race takes the next checkpoint');
   assert.equal(room().raceState(), null); const r3 = room(); r3.restoreRace(null); assert.equal(r3.race, null);
 });
 
@@ -681,7 +683,7 @@ test('zones: live-race traffic is hub only; a venue player hears none of a hub r
   assert.equal(to(late.out, 'v2').find(m => m.t === 'ok').race, null);
   const hubLate = hi(r, 'h', 'H', 20_600);
   assert.equal(to(hubLate.out, 'h').find(m => m.t === 'ok').race.state, 'running', 'a hub joiner still sees the race');
-  for (const id of ['p0', 'p1']) for (let i = 1; i <= RACE_CHECKPOINTS; i++) keep(raceMsg(r, id, { t: 'race.cp', i }, 21_000 + i * 1000 + (id === 'p1' ? 100 : 0)));
+  for (const id of ['p0', 'p1']) for (let i = 1; i <= RACE_CHECKPOINTS; i++) keep(raceMsg(r, id, { t: 'race.cp', i }, 36_000 + i * 1000 + (id === 'p1' ? 100 : 0)));
   keep(raceMsg(r, 'p0', { t: 'race.fin', ms: 25_000 }, 45_000));
   const end = keep(raceMsg(r, 'p1', { t: 'race.fin', ms: 25_100 }, 45_100));
   assert.ok(to(end.out, 'p0').find(m => m.t === 'race.end'), 'the hub heard the end');
