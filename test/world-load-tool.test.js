@@ -66,3 +66,22 @@ test('--observer: one socket in the load room for the whole run; the report says
     'observer: CLOSED 1 time: 1001 closed at the end of the 200-driver step');
   assert.match(observerReport({ joined: true, closes: [{ code: 1006, reason: '', when: 'the gap after 100' }, { code: 1001, reason: 'closed', when: 'step 150' }] }), /CLOSED 2 times: 1006 at the gap after 100; 1001 closed at step 150/);
 });
+
+// ── Real-trace replay (13 Nov 2026): the generator's cars move smoothly along the line, and say where they truly were ──
+test('lineAt: a point on the Enzo line by distance, interpolated between its 2 m points (the cars no longer jump 2 or 4 m a pose)', async () => {
+  const { lineAt } = await import('../tools/load/world-load-lib.mjs');
+  const L = { len: 4, step: 2, p: [[0, 0, 0, 10], [0, -2, 0.2, 20]] }; // two points; the lap closes back to the first
+  assert.deepEqual(lineAt(L, 0, 0), { x: 0, z: 0, h: 0, v: 10, l: 0 });
+  const mid = lineAt(L, 1, 0);
+  assert.ok(Math.abs(mid.z + 1) < 1e-9 && Math.abs(mid.h - 0.1) < 1e-9 && Math.abs(mid.v - 15) < 1e-9, JSON.stringify(mid));
+  const wrap = lineAt(L, 5, 0); // 5 m is 1 m into the lap again
+  assert.ok(Math.abs(wrap.z + 1) < 1e-9);
+  const off = lineAt(L, 0, 4); // 4 m right of the line: right of forward (-sin h, -cos h) at h 0 is +x
+  assert.ok(Math.abs(off.x - 4) < 1e-9 && Math.abs(off.z) < 1e-9);
+});
+
+test('truthLine: [room id, epoch ms to 0.01, x, z, h, s, l] for each pose sent, the clock the recorder writes as ep', async () => {
+  const { truthLine } = await import('../tools/load/world-load-lib.mjs');
+  assert.equal(truthLine('ab12cd34', 1763000000123.4567, { t: 'p', x: 1.2, z: -3.4, h: 0.12, s: 30 }), '["ab12cd34",1763000000123.46,1.2,-3.4,0.12,30,0]');
+  assert.equal(truthLine('x', 1, { t: 'p', x: 0, z: 0, h: 0, s: 0, l: 1 }), '["x",1,0,0,0,0,1]');
+});
