@@ -102,7 +102,11 @@ export const LOAD_ON_KEY = 'world:load:on'; // the load room's gate: while this 
 export const LOAD_ON_TTL_MS = 10_000; // how long the load room trusts its last read of the gate
 export const LOAD_ROOM_MAX = 300; // sockets in the load room (world-worker.js), whatever WORLD_MAX becomes
 export const WORLD_IP_MAX = 4; // sockets per client address
-export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
+export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket, sustained; faster ones are dropped
+// A bucket of poses rather than a 1 s window (13 Nov 2026, review R-I1): it refills at WORLD_POSE_MAX_HZ and holds this many, so a
+// 10 Hz page whose link stalls for 2 s and then delivers its backlog at once loses nothing (the window dropped from a 1.5 s
+// stall), and a clock that holds still only stops the refill. A flood empties it in about half a second and is dropped.
+export const WORLD_POSE_BURST = 40;
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms
 // ── Joins, leaves and the count (13 Nov 2026, review R-I2: 250 leaving together sent about 125,000 frames in 2 s and Cloudflare
 // closed sockets with 1013). A page that says `batch: true` in hi gets them gathered into one shared `roster` frame per flush,
@@ -237,7 +241,7 @@ export class Room {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
     if (this.players.size >= this.max) return { ok: false, error: 'full' };
-    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
+    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, pose: null, times: [], tokens: WORLD_POSE_BURST, tokensAt: now, pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }
 
@@ -356,7 +360,11 @@ export class Room {
       const pose = parsePose(m);
       if (!pose.ok) return bad();
       p.bad = 0;
-      if (over(p.times, WORLD_POSE_MAX_HZ)) return flooded(); // dropped; a sustained flood closes the socket
+      // the pose bucket: refilled at WORLD_POSE_MAX_HZ since the last pose (a clock that steps back refills nothing), up to the burst
+      if (p.tokensAt === undefined) { p.tokens = WORLD_POSE_BURST; p.tokensAt = now; } // restored after a wake-up
+      p.tokens = Math.min(WORLD_POSE_BURST, p.tokens + Math.max(0, now - p.tokensAt) * WORLD_POSE_MAX_HZ / 1000); p.tokensAt = Math.max(p.tokensAt, now);
+      if (p.tokens < 1) return flooded(); // dropped; a sustained flood closes the socket
+      p.tokens -= 1;
       if (pose.j) { if (now - p.lastJump < WORLD_JUMP_MS) pose.j = false; else p.lastJump = now; }
       pose.at = now; // when it arrived: the row's age is measured from here
       p.pose = pose;

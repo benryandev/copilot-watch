@@ -174,12 +174,16 @@ export class World {
 
   async alarm() {
     await this.ready;
+    // Whatever was due at the alarm's own time is due now, even if the room's clock lags real time (13 Nov 2026, review R-I1:
+    // Date.now() in a busy Durable Object moves only between events and ran 0.5 s behind at 250 drivers; the alarm fires on real
+    // time, so 'not due yet' re-armed it in the past, in a loop, until the clock caught up, and every race step was late by the lag)
+    const scheduled = this.alarmAt;
     this.alarmAt = null; // it just fired
-    const now = Date.now();
+    const now = Date.now(), due = Math.max(now, scheduled ?? 0); // the race's steps by the alarm's time; the idle reaper by the clock
     const k = this.room.reap(now);
     this.deliver(k.out); this.churnLater();
     for (const id of k.closed) { try { this.sockets.get(id)?.close(1001, 'idle'); } catch { /* gone */ } this.sockets.delete(id); }
-    const t = this.room.timers(now);
+    const t = this.room.timers(due);
     this.deliver(t.out);
     if (t.raceChanged || k.closed.length) await this.ctx.storage.put('race', this.room.raceState());
     await this.armAlarm();
