@@ -7,29 +7,30 @@ export const WORLD_VERSION = '2026-11-13.1'; // bumped on deploy so /presence sh
 export const WORLD_OFF_KEY = 'world:off'; // any value under this KV key pauses new connections and closes live ones
 export const WORLD_OFF_TTL_MS = 30_000; // how long the room trusts its last read of the kill switch
 
-/** A cached read of a KV flag: `read()` resolves to the KV value (null when absent); the result is whether it is present.
- * Re-read at most once per `ttl`. Callers that arrive while a read is in flight share it (waiting at most `timeoutMs`), so no
- * caller ever gets an answer older than the one being read. A read that throws, or is slower than `timeoutMs`, keeps the last
- * known answer (`initial` before any read has completed); only a completed read changes it. (13 Nov 2026: before this a
- * caller during the first read got a stale `false`, which for the load room's gate meant closed, and closed everyone.) */
+/** A cached read of a KV flag: `read()` resolves to the KV value (null when absent); the answer is whether it is present.
+ * At most one read per `ttl`. Only the caller that starts a read waits on it, and never more than `timeoutMs`; every caller
+ * while a read is in flight gets the cached answer at once (`initial` before any read has completed). A read that throws keeps
+ * the last answer. A read slower than `timeoutMs` is abandoned: the next caller past the ttl starts a fresh one, and the
+ * abandoned read's late answer is ignored. Only a completed, current read changes the answer. (13 Nov 2026: a stale initial
+ * `false` closed the load room's owner; then a hung read made every main-room message wait. Neither can happen now.) */
 export function kvFlag(read, { ttl, timeoutMs = 2000, initial = false }) {
   let at = -Infinity, value = initial, inflight = null;
   return async now => {
-    if (!inflight && now - at >= ttl) {
-      at = now;
-      inflight = (async () => { try { value = (await read()) != null; } catch { /* keep the last answer */ } finally { inflight = null; } })();
-    }
-    const job = inflight;
-    if (job) {
-      let timer;
-      await Promise.race([job, new Promise(r => { timer = setTimeout(r, timeoutMs); })]);
-      clearTimeout(timer);
-    }
+    if (inflight || now - at < ttl) return value;
+    at = now;
+    const job = { abandoned: false };
+    job.done = (async () => { try { const v = (await read()) != null; if (!job.abandoned) value = v; } catch { /* keep the last answer */ } })();
+    inflight = job;
+    let timer;
+    const late = await Promise.race([job.done.then(() => false), new Promise(r => { timer = setTimeout(() => r(true), timeoutMs); })]);
+    clearTimeout(timer);
+    if (late) job.abandoned = true;
+    if (inflight === job) inflight = null;
     return value;
   };
 }
-/** The kill switch: true while `world:off` exists; absent (and before the first read) is not paused. */
-export const offChecker = (read, ttl = WORLD_OFF_TTL_MS) => kvFlag(read, { ttl, initial: false });
+/** The kill switch: true while `world:off` exists; absent (and before the first completed read) is not paused. */
+export const offChecker = (read, ttl = WORLD_OFF_TTL_MS, timeoutMs = 2000) => kvFlag(read, { ttl, timeoutMs, initial: false });
 
 export const WORLD_RADIUS = 605; // m from the world centre (site world 575 m plus a 30 m margin; the Lagoon is inside it now): anything further is not a place a car can be
 export const WORLD_MAX_SPEED = 40; // m/s, above the car's top speed with a margin for a jump landing
