@@ -89,12 +89,15 @@ export const WORLD_IP_MAX = 4; // sockets per client address
 export const WORLD_POSE_MAX_HZ = 20; // poses per second per socket; faster ones are dropped
 export const WORLD_SNAPSHOT_MS = 100; // at most one snapshot per 100 ms
 // ── Interest filtering in a crowd (13 Nov 2026, the Enzo launch) ──
-// Up to WORLD_NEAR_FROM movers in a zone, everyone there gets every mover's row (the one snapshot, as always). Above it, each
-// recipient gets its own row, its WORLD_NEAR nearest movers (from its own last pose) and its race mates; a mover stays in its
-// set until it is beyond rank WORLD_NEAR_KEEP, so a car near the edge does not flicker in and out. The page draws at most 24
+// Up to WORLD_NEAR_FROM movers in a zone, everyone there gets every mover's row (the one snapshot, as always). Above it, and
+// until the zone falls below WORLD_NEAR_LEAVE (so a crowd hovering at 60 does not flip), each recipient whose page said
+// `near: true` in its hi gets its own row, its WORLD_NEAR nearest movers (from its own last pose) and its race mates; a mover stays in its
+// set while it stays within rank WORLD_NEAR_KEEP (at most WORLD_NEAR_KEEP in all, by rank), so a car near the edge does not
+// flicker in and out. A page from before (no `near`) keeps the full shared snapshot: it would leave dropped cars frozen. The page draws at most 24
 // (site peers-math.js DRAW_CAP), so 40 leaves a margin. A mover that leaves a set is named once in the snapshot's `o`, and the
 // page puts that car away rather than leaving it frozen where it was last heard.
 export const WORLD_NEAR_FROM = 60;
+export const WORLD_NEAR_LEAVE = 55;
 export const WORLD_NEAR = 40;
 export const WORLD_NEAR_KEEP = 48;
 export const WORLD_RENAME_SEC = 10;
@@ -187,6 +190,7 @@ export class Room {
     this.driverN = 0;
     this.lastSnap = -Infinity;
     this.dirty = new Set();
+    this.crowded = new Set(); // zones in crowd mode (entered above WORLD_NEAR_FROM movers, left below WORLD_NEAR_LEAVE)
     this.race = null; // the live race, if any (see openRace)
     this.raceTracks = [...raceTracks]; // the tracks a race may run on (a test seam; WORLD_RACE_TRACKS)
   }
@@ -210,14 +214,14 @@ export class Room {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
     if (this.players.size >= this.max) return { ok: false, error: 'full' };
-    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
+    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }
 
   /** What the shell stores on the socket so the roster survives hibernation. */
   attachment(id) {
     const p = this.players.get(id);
-    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
+    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
   }
 
   /** Rebuild joined players from stored attachments after a wake-up. */
@@ -225,7 +229,7 @@ export class Room {
     for (const e of entries) {
       if (!e?.id) continue;
       // Last heard is what the attachment says (refreshed every 30 s of messages), else when it joined: a wake-up must not make a dead socket look alive
-      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
+      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
       this.colourN++;
     }
   }
@@ -278,6 +282,7 @@ export class Room {
       p.car = parseCar(m.car);
       p.zone = parseZone(m.zone); // set once, on hi: a venue is its own page, so changing zone is a new socket
       p.raceTracks = m.raceTracks === true; // a page that sends race.open with its track and can drive to any race track
+      p.nearOk = m.near === true; // a page that puts away the cars named in a snapshot's o: it may get the crowd's cut
       p.joined = true; p.bad = 0;
       const peers = this.joined().filter(o => o !== p).map(o => this.peerView(o));
       const race = this.race && this.race.state !== 'done' && this.seesRace(p, this.race) ? { ...this.raceView(), t: undefined, state: this.race.state, order: this.order() } : null;
@@ -488,14 +493,18 @@ export class Room {
     this.lastSnap = now;
     const movers = new Map(); // zone → players with a pose, in the room's order
     for (const o of this.players.values()) if (o.joined && o.pose && snaps.has(o.zone)) { const l = movers.get(o.zone); if (l) l.push(o); else movers.set(o.zone, [o]); }
-    const crowd = new Map(); // zone → { rows: id → [row, its JSON] } for a zone over the threshold
-    for (const [z, l] of movers) if (l.length > WORLD_NEAR_FROM) crowd.set(z, { rows: new Map(snaps.get(z).p.map(row => [row[0], [row, JSON.stringify(row)]])) });
+    for (const [z, l] of movers) {
+      if (l.length > WORLD_NEAR_FROM) this.crowded.add(z);
+      else if (l.length < WORLD_NEAR_LEAVE) this.crowded.delete(z);
+    }
+    const crowd = new Map(); // zone → { rows: id → [row, its JSON] } for a zone in crowd mode, built when first needed
     const out = [];
     for (const o of this.players.values()) {
       const s = o.joined && snaps.get(o.zone);
       if (!s) continue;
-      const c = crowd.get(o.zone);
-      if (!c) { o.near = null; out.push(msg(o.id, s)); continue; }
+      if (!o.nearOk || !this.crowded.has(o.zone)) { o.nearSet = null; out.push(msg(o.id, s)); continue; }
+      let c = crowd.get(o.zone);
+      if (!c) crowd.set(o.zone, (c = { rows: new Map(s.p.map(row => [row[0], [row, JSON.stringify(row)]])) }));
       const m = this.nearSnap(o, s, movers.get(o.zone), c.rows);
       if (m) out.push(msg(o.id, m));
     }
@@ -507,7 +516,7 @@ export class Room {
    * cut, every mover outside it). Null when it has nothing to hear. `rows` maps each mover this flush to [row, its JSON], built
    * once per flush. Rows go own first, then the set in the room's order. */
   nearSnap(o, s, movers, rows) {
-    const set = new Set(), prev = o.near;
+    const set = new Set(), prev = o.nearSet;
     if (!o.pose) { for (let i = 0; i < movers.length && set.size < WORLD_NEAR; i++) if (movers[i] !== o) set.add(movers[i].id); } // nowhere yet: the first 40
     else {
       const n = movers.length, d = this.nearBuf?.length >= 2 * n ? this.nearBuf : (this.nearBuf = new Float64Array(2 * n + 64));
@@ -520,18 +529,22 @@ export class Room {
       const vIn = others > WORLD_NEAR ? kth(others > WORLD_NEAR_KEEP ? c.subarray(0, WORLD_NEAR_KEEP) : c.subarray(0, n), WORLD_NEAR) : Infinity;
       let less = 0; if (vIn !== Infinity) for (let i = 0; i < n; i++) if (d[i] < vIn) less++;
       let ties = WORLD_NEAR - less; // equal to the 40th: the first ones in the room's order
+      const kept = []; // last flush's members outside the nearest 40 but within the keep distance
       for (let i = 0; i < n; i++) {
         const di = d[i];
         if (di > vKeep || movers[i] === o) continue;
-        if (di < vIn || (di === vIn && ties-- > 0) || (prev && prev.has(movers[i].id))) set.add(movers[i].id);
+        if (di < vIn || (di === vIn && ties-- > 0)) set.add(movers[i].id);
+        else if (prev && prev.has(movers[i].id)) kept.push(i);
       }
+      if (kept.length > WORLD_NEAR_KEEP - set.size) kept.sort((a, b) => d[a] - d[b] || a - b); // by rank, then the room's order
+      for (let k = 0; k < kept.length && set.size < WORLD_NEAR_KEEP; k++) set.add(movers[kept[k]].id);
     }
     const r = this.race;
     if (r && r.state !== 'done' && r.entrants.has(o.id)) for (const id of r.entrants.keys()) if (id !== o.id && this.players.get(id)?.zone === o.zone) set.add(id); // quiet this flush or not: never put away
     const gone = [];
     if (prev) { for (const id of prev) if (!set.has(id) && this.players.has(id)) gone.push(id); }
     else for (const q of movers) if (q !== o && !set.has(q.id)) gone.push(q.id);
-    o.near = set;
+    o.nearSet = set;
     const p = [], txt = [];
     const own = rows.get(o.id);
     if (own) { p.push(own[0]); txt.push(own[1]); }
