@@ -125,6 +125,9 @@ async function ipKeyOf(ip, salt) {
   return [...new Uint8Array(d)].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Storage writes that are bookkeeping, not promises to a visitor: they must not hold the room's outgoing messages (the output gate). */
+const UNCONFIRMED = Object.freeze({ allowUnconfirmed: true });
+
 /** The room. Hibernating websockets; the roster is rebuilt from socket attachments after a wake-up. */
 export class World {
   constructor(ctx, env) {
@@ -151,24 +154,38 @@ export class World {
         else if (this.room.open(a.id, { ipKey: a.ipKey }, now).ok) this.room.players.get(a.id).lastMsg = a.since ?? now; // never said hi: ages from when it arrived
       }
       this.room.restore(joined, now);
-      this.room.restoreRace(await ctx.storage.get('race')); // a live race survives eviction
+      const stored = await ctx.storage.get('race');
+      this.raceStored = JSON.stringify(stored ?? null); // what storage holds: a write only when the race differs from it
+      this.room.restoreRace(stored); // a live race survives eviction
+      await this.writeRace();
       await this.armAlarm();
     });
   }
 
-  /** One alarm for two jobs: the idle reaper (a minute out while anyone is connected) and the race timers. An
-   * existing earlier alarm is left alone; a later one is pulled in. */
+  /** One alarm for two jobs: the idle reaper (a minute out while anyone is connected) and the race timers. An alarm already set
+   * at or before the one wanted is left alone (even overdue: it is about to fire, and alarm() re-arms); a later one is pulled in.
+   * Unconfirmed (13 Nov 2026, the output gate): bookkeeping must never hold visitors' messages while storage confirms. Lost only
+   * if the write fails, and a failed write resets the object, whose constructor arms it again. */
   async armAlarm() {
     const due = nextAlarm(this.sockets.size ? Date.now() + WORLD_IDLE_MS : null, this.room.due());
     if (due == null) return;
-    if (this.alarmAt != null && this.alarmAt > Date.now() && this.alarmAt <= due) return; // an earlier one is already set
+    if (this.alarmAt != null && this.alarmAt <= due) return;
     this.alarmAt = due;
-    await this.ctx.storage.setAlarm(due);
+    await this.ctx.storage.setAlarm(due, UNCONFIRMED);
+  }
+
+  /** The race state to storage, only when it differs from what storage holds; unconfirmed, like the alarm (lost at worst with
+   * an eviction or a failed write, which costs that one race). */
+  async writeRace() {
+    const st = this.room.raceState(), s = JSON.stringify(st);
+    if (s === this.raceStored) return;
+    this.raceStored = s;
+    await this.ctx.storage.put('race', st, UNCONFIRMED);
   }
 
   /** The race changed: keep storage and the alarm in step. */
   async raceChanged() {
-    await this.ctx.storage.put('race', this.room.raceState());
+    await this.writeRace();
     await this.armAlarm();
   }
 
@@ -185,7 +202,7 @@ export class World {
     for (const id of k.closed) { try { this.sockets.get(id)?.close(1001, 'idle'); } catch { /* gone */ } this.sockets.delete(id); }
     const t = this.room.timers(due);
     this.deliver(t.out);
-    if (t.raceChanged || k.closed.length) await this.ctx.storage.put('race', this.room.raceState());
+    if (t.raceChanged || k.closed.length) await this.writeRace();
     await this.armAlarm();
   }
 
@@ -235,7 +252,7 @@ export class World {
       let body = {};
       try { body = await req.json(); } catch { /* empty */ }
       const k = this.room.kick({ id: body.id, name: body.name }, body.minutes, now);
-      await this.ctx.storage.put('blocks', k.blocks);
+      await this.ctx.storage.put('blocks', k.blocks); // confirmed on purpose: an admin's rare kick, and the block must hold before the kicked page hears of it
       this.deliver(k.out); this.churnLater();
       await this.raceChanged();
       for (const id of k.closed) { try { this.sockets.get(id)?.close(1008, 'kicked'); } catch { /* gone */ } this.sockets.delete(id); }
@@ -284,7 +301,7 @@ export class World {
     for (const [id, ws] of this.sockets) { this.room.close(id); try { ws.close(1001, reason); } catch { /* gone */ } }
     this.sockets.clear();
     this.room.restoreRace(null);
-    this.ctx.storage.put('race', null).catch(() => {});
+    this.writeRace().catch(() => {});
   }
 
   async webSocketClose(ws) { await this.ready; const id = this.idOf(ws); if (id) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); this.churnLater(); if (c.raceChanged) await this.raceChanged(); } }
