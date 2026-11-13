@@ -65,3 +65,25 @@ export function observerReport({ joined, closes }) {
   if (!closes.length) return 'observer: in the load room for the whole run, never closed';
   return `observer: CLOSED ${closes.length} time${closes.length > 1 ? 's' : ''}: ${closes.map(c => `${`${c.code} ${c.reason || ''}`.trim()} at ${c.when}`).join('; ')}`;
 }
+
+const wrapAngle = a => Math.atan2(Math.sin(a), Math.cos(a));
+/** The point `s` metres round the line `L` ({ len, step, p: [[x, z, h, v, l?], …] }), `lat` metres right of it, interpolated
+ * between its points (position, heading the short way round, speed); `l` is the level of the point before. */
+export function lineAt(L, s, lat) {
+  const n = L.p.length, u = (((s % L.len) + L.len) % L.len) / L.step, i = Math.floor(u) % n, f = u - Math.floor(u);
+  const a = L.p[i], b = L.p[(i + 1) % n];
+  const h = a[2] + wrapAngle(b[2] - a[2]) * f;
+  const x = a[0] + (b[0] - a[0]) * f, z = a[1] + (b[1] - a[1]) * f;
+  return { x: x + Math.cos(h) * lat, z: z - Math.sin(h) * lat, h, v: a[3] + (b[3] - a[3]) * f, l: a[4] === 1 ? 1 : 0 };
+}
+
+/** One line of world-load's --truth log: the pose a car sent, with its room id and the epoch ms it was sent (performance.timeOrigin
+ * + performance.now(), the clock world-record.mjs writes as `ep`, so the two files join on id and time). */
+export const truthLine = (id, ep, m) => JSON.stringify([id, Math.round(ep * 100) / 100, m.x, m.z, m.h, m.s, m.l === 1 ? 1 : 0]);
+
+/** The most frames counted in any one second (`perSecond`: second → count) from `fromMs` to `toMs`. */
+export function worstSecond(perSecond, fromMs, toMs) {
+  let w = 0;
+  for (const [s, n] of perSecond) if (s * 1000 >= Math.floor(fromMs / 1000) * 1000 && s * 1000 <= toMs) w = Math.max(w, n);
+  return w;
+}

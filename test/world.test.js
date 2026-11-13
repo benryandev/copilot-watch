@@ -58,8 +58,9 @@ test('room: hi joins, replies ok with peers, tells the others, counts', () => {
   const ok = to(out, 'b').find(m => m.t === 'ok');
   assert.equal(ok.id, 'b'); assert.equal(ok.name, 'Aveli'); assert.equal(ok.now, 10);
   assert.equal(ok.peers.length, 1); assert.equal(ok.peers[0].name, 'Driver 01'); assert.equal(ok.peers[0].id, 'a');
-  assert.deepEqual(to(out, 'a').map(m => m.t), ['join', 'n']);
-  assert.equal(to(out, 'a')[1].online, 2); assert.equal(r.online(), 2);
+  // a page from before (no batch in its hi) hears the join at once; the count follows in the next flush (13 Nov 2026, R-I2)
+  assert.deepEqual(to(out, 'a').map(m => m.t), ['join']);
+  assert.equal(to(r.flush(20).out, 'a').find(m => m.t === 'n').online, 2); assert.equal(r.online(), 2);
   assert.deepEqual(r.attachment('b'), { id: 'b', name: 'Aveli', colour: ok.colour, ipKey: 'kb', since: 10, heardAt: 10 });
 });
 
@@ -145,8 +146,10 @@ test('room: duplicates and fallbacks resolve across joins', () => {
 
 test('room: close broadcasts leave and count; a leaver frees their name', () => {
   const r = room(); hi(r, 'a', 'Aveli'); hi(r, 'b', 'B');
+  r.flush(1);
   const { out } = r.close('a', 5);
-  assert.deepEqual(to(out, 'b'), [{ t: 'leave', id: 'a' }, { t: 'n', online: 1, zones: { hub: 1 } }]);
+  assert.deepEqual(to(out, 'b'), [{ t: 'leave', id: 'a' }]);
+  assert.deepEqual(to(r.flush(1001).out, 'b'), [{ t: 'n', online: 1, zones: { hub: 1 } }], 'the count in the next flush, a second after the last');
   assert.equal(to(hi(r, 'c', 'Aveli', 6).out, 'c')[0].name, 'Aveli');
   assert.equal(r.close('zz', 7).out.length, 0);
 });
@@ -174,7 +177,7 @@ test('room: kick by name closes every match and returns persistent blocks', () =
   assert.deepEqual(k.closed.sort(), ['a', 'b']);
   assert.deepEqual(Object.keys(k.blocks).sort(), ['i:ka', 'i:kb', 's:a', 's:b']);
   assert.equal(r.online(), 1);
-  assert.deepEqual(to(k.out, 'c').map(m => m.t), ['leave', 'n', 'leave', 'n']);
+  assert.deepEqual(to(k.out, 'c').map(m => m.t), ['leave', 'leave']);
 });
 
 test('room: restore rebuilds the roster from attachments and the next snapshot reaches all', () => {
@@ -247,7 +250,7 @@ test('room: reap drops sockets silent for over a minute, joined or not, and tell
   assert.deepEqual(r.reap(59_000), { closed: [], out: [] });
   const k = r.reap(61_000);
   assert.deepEqual(k.closed.sort(), ['a', 'c']);
-  assert.deepEqual(to(k.out, 'b').map(m => m.t), ['leave', 'n']);
+  assert.deepEqual(to(k.out, 'b').map(m => m.t), ['leave']);
   assert.equal(r.online(), 1);
   assert.deepEqual(r.reap(90_000).closed, []); // b spoke at 30 s
   assert.deepEqual(r.reap(90_001).closed, ['b']);
@@ -537,12 +540,15 @@ test('zones: hi carries a zone, bad or missing zones are hub, counts are per zon
   const ok = to(out, 'c').find(m => m.t === 'ok');
   assert.deepEqual(ok.zones, { hub: 2, 'realfi-v1': 1 });
   assert.deepEqual(Object.fromEntries(ok.peers.map(p => [p.id, p.zone])), { a: 'realfi-v1', b: 'hub' });
-  assert.deepEqual(to(out, 'a'), [{ t: 'join', id: 'c', name: 'C', colour: ok.colour, zone: 'hub' }, { t: 'n', online: 3, zones: { hub: 2, 'realfi-v1': 1 } }]);
-  assert.deepEqual(to(out, 'b').map(m => m.t), ['join', 'n']);
+  assert.deepEqual(to(out, 'a'), [{ t: 'join', id: 'c', name: 'C', colour: ok.colour, zone: 'hub' }]);
+  assert.deepEqual(to(out, 'b').map(m => m.t), ['join']);
+  assert.deepEqual(to(r.flush(0).out, 'a'), [{ t: 'n', online: 3, zones: { hub: 2, 'realfi-v1': 1 } }], 'the count, per zone, in the next flush');
   assert.equal(r.players.get('c').zone, 'hub');
-  // leave and kick carry the counts too
-  assert.deepEqual(to(r.close('b').out, 'a'), [{ t: 'leave', id: 'b' }, { t: 'n', online: 2, zones: { hub: 1, 'realfi-v1': 1 } }]);
-  assert.deepEqual(to(r.kick({ name: 'C' }, 5, 0).out, 'a'), [{ t: 'leave', id: 'c' }, { t: 'n', online: 1, zones: { 'realfi-v1': 1 } }]);
+  // leave and kick: the single leave at once, the count a second after the last
+  assert.deepEqual(to(r.close('b', 10).out, 'a'), [{ t: 'leave', id: 'b' }]);
+  assert.deepEqual(to(r.flush(1000).out, 'a'), [{ t: 'n', online: 2, zones: { hub: 1, 'realfi-v1': 1 } }]);
+  assert.deepEqual(to(r.kick({ name: 'C' }, 5, 1100).out, 'a'), [{ t: 'leave', id: 'c' }]);
+  assert.deepEqual(to(r.flush(2000).out, 'a'), [{ t: 'n', online: 1, zones: { 'realfi-v1': 1 } }]);
 });
 
 test('zones: snapshots go to the mover\'s zone only; movers in two zones make two snapshots', () => {
@@ -642,7 +648,8 @@ test('dedupe: the same device joining again closes the older socket, the count n
   assert.equal(ok.name, 'Aveli', 'the old name is free again');
   const cMsgs = to(res.out, 'c');
   assert.deepEqual(cMsgs.filter(m => m.t === 'leave'), [{ t: 'leave', id: 'a' }]);
-  assert.deepEqual(cMsgs.filter(m => m.t === 'n'), [{ t: 'n', online: 2, zones: { hub: 2 } }], 'one count, after the dedupe');
+  assert.deepEqual(cMsgs.filter(m => m.t === 'n'), [], 'no count at once');
+  assert.deepEqual(to(r.flush(20).out, 'c').filter(m => m.t === 'n'), [{ t: 'n', online: 2, zones: { hub: 2 } }], 'one count, after the dedupe');
   assert.equal(r.attachment('b').device, D);
 });
 
@@ -713,7 +720,7 @@ test('car: the attachment keeps it through a wake-up; a junk stored car is dropp
 });
 
 test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no l is relayed as before', () => {
-  const r = room(); hi(r, 'a', 'A'); hi(r, 'b', 'B');
+  const r = room(); hi(r, 'a', 'A'); hi(r, 'b', 'B'); r.flush(-1000); // the joins' count goes out first
   // on the deck: the seventh field is 1 (since 13 Nov it is always there, 0 off a deck, then the pose's age)
   assert.deepEqual(to(pose(r, 'a', 0, { l: 1 }).out, 'b'), [{ t: 's', now: 0, p: [['a', 1, 2, 0.5, 3, 0, 1, 0]] }]);
   assert.equal(r.peerView(r.players.get('a')).l, 1, 'a joiner hears the level in ok.peers');
@@ -730,7 +737,7 @@ test('room: a pose with l: 1 is relayed with its level, l: 2 is a bad frame, no 
 
 test('room: the version names the deploy (13 Nov 2026: the gate read, the pose age)', async () => {
   const { WORLD_VERSION } = await import('../src/world.js');
-  assert.equal(WORLD_VERSION, '2026-11-13.2');
+  assert.equal(WORLD_VERSION, '2026-11-13.3');
 });
 
 // Circuito Enzo (11 Nov 2026): closed in the registry, its zone and its far corner still belong to the room

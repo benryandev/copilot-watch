@@ -174,12 +174,16 @@ export class World {
 
   async alarm() {
     await this.ready;
+    // Whatever was due at the alarm's own time is due now, even if the room's clock lags real time (13 Nov 2026, review R-I1:
+    // Date.now() in a busy Durable Object moves only between events and ran 0.5 s behind at 250 drivers; the alarm fires on real
+    // time, so 'not due yet' re-armed it in the past, in a loop, until the clock caught up, and every race step was late by the lag)
+    const scheduled = this.alarmAt;
     this.alarmAt = null; // it just fired
-    const now = Date.now();
+    const now = Date.now(), due = Math.max(now, scheduled ?? 0); // the race's steps by the alarm's time; the idle reaper by the clock
     const k = this.room.reap(now);
-    this.deliver(k.out);
+    this.deliver(k.out); this.churnLater();
     for (const id of k.closed) { try { this.sockets.get(id)?.close(1001, 'idle'); } catch { /* gone */ } this.sockets.delete(id); }
-    const t = this.room.timers(now);
+    const t = this.room.timers(due);
     this.deliver(t.out);
     if (t.raceChanged || k.closed.length) await this.ctx.storage.put('race', this.room.raceState());
     await this.armAlarm();
@@ -197,10 +201,16 @@ export class World {
     }
   }
 
+  /** A flush in `ms` (or sooner, if one is already due sooner). After each flush, joins, leaves or a count still waiting re-arm it. */
   flushLater(ms) {
-    if (this.flushTimer) return;
-    this.flushTimer = setTimeout(() => { this.flushTimer = null; this.deliver(this.room.flush(Date.now()).out); }, ms);
+    const due = Date.now() + Math.max(0, ms);
+    if (this.flushTimer && this.flushDue <= due) return;
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushDue = due;
+    this.flushTimer = setTimeout(() => { this.flushTimer = null; this.deliver(this.room.flush(Date.now()).out); this.churnLater(); }, Math.max(0, ms));
   }
+  /** Joins, leaves or the count waiting to go out (Room.pendingIn): flush for them. */
+  churnLater() { const w = this.room.pendingIn(Date.now()); if (w !== null) this.flushLater(w); }
 
   async fetch(req) {
     await this.ready;
@@ -226,7 +236,7 @@ export class World {
       try { body = await req.json(); } catch { /* empty */ }
       const k = this.room.kick({ id: body.id, name: body.name }, body.minutes, now);
       await this.ctx.storage.put('blocks', k.blocks);
-      this.deliver(k.out);
+      this.deliver(k.out); this.churnLater();
       await this.raceChanged();
       for (const id of k.closed) { try { this.sockets.get(id)?.close(1008, 'kicked'); } catch { /* gone */ } this.sockets.delete(id); }
       return json({ closed: k.closed, until: k.closed.length ? k.blocks['s:' + k.closed[0]] : null }, 200, '');
@@ -262,9 +272,10 @@ export class World {
     // Stored on first hi, on every rename, and every 30 s of messages (so the last-heard time survives hibernation)
     if (a && (cur?.name !== a.name || a.heardAt - (cur?.heardAt ?? 0) > 30_000)) { try { ws.serializeAttachment(a); } catch { /* closing */ } }
     if (res.flushIn) this.flushLater(res.flushIn);
+    this.churnLater();
     // The same device joined again: the room already dropped the older player and told its socket why; close it with a code the client can read
     for (const o of res.closeOthers ?? []) { try { this.sockets.get(o.id)?.close(4001, o.reason); } catch { /* gone */ } this.sockets.delete(o.id); }
-    if (res.close) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); try { ws.close(1008, res.close); } catch { /* already closing */ } if (c.raceChanged) await this.raceChanged(); }
+    if (res.close) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); try { ws.close(1008, res.close); } catch { /* already closing */ } this.churnLater(); if (c.raceChanged) await this.raceChanged(); }
     if (res.raceChanged) await this.raceChanged();
   }
 
@@ -276,6 +287,6 @@ export class World {
     this.ctx.storage.put('race', null).catch(() => {});
   }
 
-  async webSocketClose(ws) { await this.ready; const id = this.idOf(ws); if (id) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); if (c.raceChanged) await this.raceChanged(); } }
+  async webSocketClose(ws) { await this.ready; const id = this.idOf(ws); if (id) { const c = this.room.close(id); this.deliver(c.out); this.sockets.delete(id); this.churnLater(); if (c.raceChanged) await this.raceChanged(); } }
   async webSocketError(ws) { return this.webSocketClose(ws); }
 }

@@ -15,13 +15,16 @@
 // The load room is closed by default: open it first with POST /load-open (admin). Throughout a run one plain socket on the
 // main room pings every second; the run stops when its ping p95 passes 250 ms or it is refused or closed (--no-main-watch:
 // local runs only). A remote run will not start while the main room holds more than 3 people unless --busy-ok.
+// --truth <file> writes every pose each car sends as [room id, epoch ms, x, z, h, s, l] (exact, before rounding), joinable with
+// world-record.mjs's recording on the room's ids and the epoch clock (performance.timeOrigin + performance.now() in both).
 // --observer keeps one more socket in the load room across every step and gap, as the owner's tab would be, and reports
 // each time it is closed, with the code, the reason and the phase of the run.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { socketUrl, hostAllowed, abortWhy, mainUrl, presenceUrl, startRefusal, mainWatchRefusal, observerReport } from './world-load-lib.mjs';
+import { socketUrl, hostAllowed, abortWhy, mainUrl, presenceUrl, startRefusal, mainWatchRefusal, observerReport, lineAt, truthLine, worstSecond } from './world-load-lib.mjs';
+import { createWriteStream } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
@@ -48,6 +51,9 @@ const A = {
   noCpu: flag('no-cpu'),
   noMainWatch: flag('no-main-watch'), // local runs only: no plain socket on the main room
   busyOk: flag('busy-ok'), // start a remote run although the main room holds more than 3
+  truth: opt('truth', null), // a file: every pose each car sends, with its room id and the epoch ms it was sent (world-load-lib truthLine)
+  joinStorm: flag('join-storm'), // every step's sockets open within 5 s; the worst second of frames sent room-wide is reported
+  leaveStorm: flag('leave-storm'), // every step's sockets close within 2 s while the rest listen; the worst second is reported
   observer: flag('observer'), // one more socket in the load room for the whole run, steps and gaps, that reports any close
 };
 const STEPS = (A.steps ? A.steps.split(',').map(Number) : [A.drivers]).filter(n => Number.isInteger(n) && n > 0);
@@ -112,14 +118,15 @@ function makeDriver(i, n, run) {
     ws: null, timers: [], opened: false, joined: false, sent: 0, recv: 0, bytes: 0, sentPoses: new Map(), lastT: 0 };
   const headers = { origin: A.origin, 'user-agent': 'world-load' };
   if (LOAD_ROOM) headers['x-load-ip'] = d.ip; // the load room keys each socket by this; the main room ignores it
+  // Along the line by distance, interpolated between its 2 m points (13 Nov 2026: snapping to them made the cars themselves move 2
+  // or 4 m a pose); the pose sent is rounded as the page rounds it, and `d.true` keeps the exact one for the --truth log
   const pose = now => {
     const dt = d.lastT ? (now - d.lastT) / 1000 : 0; d.lastT = now;
-    const idx = Math.floor(d.s / LINE.step) % LINE.p.length, p = LINE.p[idx];
-    d.s = (d.s + p[3] * d.pace * dt) % LINE.len;
-    const q = LINE.p[Math.floor(d.s / LINE.step) % LINE.p.length];
-    const x = r1(q[0] + Math.cos(q[2]) * d.lat), z = r1(q[1] - Math.sin(q[2]) * d.lat); // right of forward (-sin h, -cos h)
-    const m = { t: 'p', x, z, h: q[2], s: r1(Math.min(40, q[3] * d.pace)) };
-    if (q[4] === 1) m.l = 1;
+    d.s = (d.s + lineAt(LINE, d.s, 0).v * d.pace * dt) % LINE.len;
+    const q = lineAt(LINE, d.s, d.lat), sp = Math.min(40, q.v * d.pace);
+    d.true = { x: q.x, z: q.z, h: q.h, s: sp, l: q.l };
+    const m = { t: 'p', x: r1(q.x), z: r1(q.z), h: r2(q.h), s: r1(sp) };
+    if (q.l === 1) m.l = 1;
     return m;
   };
   const send = m => { try { d.ws.send(JSON.stringify(m)); d.sent++; run.sentMsgs++; } catch { /* closing */ } };
@@ -129,18 +136,18 @@ function makeDriver(i, n, run) {
     d.ws = ws;
     ws.addEventListener('open', () => {
       d.opened = true; run.opened++;
-      send({ t: 'hi', v: 1, name: d.name, zone: A.zone, device: d.device, raceTracks: true, near: true }); // as the page's hiMessage()
+      send({ t: 'hi', v: 1, name: d.name, zone: A.zone, device: d.device, raceTracks: true, near: true, batch: true }); // as the page's hiMessage()
     });
     ws.addEventListener('message', ev => {
       const now = performance.now(), raw = String(ev.data);
-      d.recv++; d.bytes += raw.length; run.recvMsgs++; run.recvBytes += raw.length;
+      d.recv++; d.bytes += raw.length; run.recvMsgs++; run.recvBytes += raw.length; countFrame();
       run.bucket().msgs++; run.bucket().bytes += raw.length;
       let m; try { m = JSON.parse(raw); } catch { run.badFrames++; return; }
       run.types[m.t] = (run.types[m.t] || 0) + 1;
       if (m.t === 'ok') {
         d.joined = true; d.id = m.id; run.joined++; run.joinMs.push(now - d.t0); run.okPeers.push(Array.isArray(m.peers) ? m.peers.length : 0);
         d.lastT = 0;
-        d.timers.push(setInterval(() => { const t = performance.now(), p = pose(t); d.sentPoses.set(`${p.x},${p.z}`, t); if (d.sentPoses.size > 40) d.sentPoses.delete(d.sentPoses.keys().next().value); send(p); run.poses++; }, A.sendMs));
+        d.timers.push(setInterval(() => { const t = performance.now(), p = pose(t); d.sentPoses.set(`${p.x},${p.z}`, t); if (d.sentPoses.size > 40) d.sentPoses.delete(d.sentPoses.keys().next().value); send(p); run.poses++; if (TRUTH) TRUTH.write(truthLine(d.id, performance.timeOrigin + t, { ...d.true, t: 'p' }) + '\n'); }, A.sendMs));
         const ping = () => send({ t: 'ping', echo: performance.now() });
         d.timers.push(setTimeout(() => { ping(); d.timers.push(setInterval(ping, A.pingMs)); }, Math.random() * Math.min(A.pingMs, 2000)));
       } else if (m.t === 'pong') {
@@ -195,13 +202,16 @@ let WATCH = null;
 
 // ---------- the observer: a socket in the load room across steps and gaps, like the owner's tab; any close is reported ----------
 let PHASE = 'the start';
+// Frames received by every socket of this run, per second: with every socket in the room ours, this is what the room sent
+const FRAMES = new Map();
+const countFrame = () => { const k = Math.floor(performance.now() / 1000); FRAMES.set(k, (FRAMES.get(k) || 0) + 1); };
 function observer() {
   const o = { joined: false, closes: [], stopping: false, ws: null, timer: null };
   const open = () => {
     const ws = new WebSocket(WS_URL, { headers: { origin: A.origin, 'user-agent': 'world-load observer', 'x-load-ip': 'observer' } });
     o.ws = ws;
-    ws.addEventListener('open', () => { ws.send(JSON.stringify({ t: 'hi', v: 1, name: 'Observer', zone: A.zone, raceTracks: true, near: true })); });
-    ws.addEventListener('message', ev => { try { if (JSON.parse(String(ev.data)).t === 'ok') o.joined = true; } catch { /* not json */ } });
+    ws.addEventListener('open', () => { ws.send(JSON.stringify({ t: 'hi', v: 1, name: 'Observer', zone: A.zone, raceTracks: true, near: true, batch: true })); });
+    ws.addEventListener('message', ev => { countFrame(); try { if (JSON.parse(String(ev.data)).t === 'ok') o.joined = true; } catch { /* not json */ } });
     ws.addEventListener('close', ev => {
       if (o.stopping) return;
       o.closes.push({ code: ev.code, reason: ev.reason || '', when: PHASE });
@@ -233,7 +243,9 @@ async function step(n) {
   const live = () => drivers.filter(d => d.ws?.readyState === 1).length;
   const liveTimer = setInterval(() => { run.bucket().live = live(); }, 1000);
   PHASE = `the ramp of the ${n}-driver step`;
-  for (let i = 0; i < n; i++) { drivers[i].start(); await sleep((A.ramp * 1000) / n); }
+  const rampS = A.joinStorm ? 5 : A.ramp, joinFrom = performance.now();
+  for (let i = 0; i < n; i++) { drivers[i].start(); await sleep((rampS * 1000) / n); }
+  const joinTo = performance.now() + 5000;
   PHASE = `the steady ${n}-driver step`;
   const steadyAt = performance.now(), steady0 = { msgs: run.recvMsgs, bytes: run.recvBytes, sent: run.sentMsgs }, cpuSteady0 = A.noCpu ? null : workerdCpuSeconds();
   for (let s = 0; s < A.duration; s++) { await sleep(1000); if (WATCH?.bad(t0)) break; } // the main room suffering ends the step at once
@@ -242,7 +254,10 @@ async function step(n) {
   const cpu1 = A.noCpu ? null : workerdCpuSeconds();
   run.stopping = true;
   PHASE = `the end of the ${n}-driver step (all its sockets leaving)`;
-  drivers.forEach(d => d.stop());
+  const leaveFrom = performance.now();
+  if (A.leaveStorm) { for (const d of drivers) { d.stop(); await sleep(2000 / n); } await sleep(3000); } // all gone within 2 s, the rest listening
+  else drivers.forEach(d => d.stop());
+  const leaveTo = performance.now();
   clearInterval(liveTimer); if (cpuTimer) clearInterval(cpuTimer);
   for (let k = 0; k < 50 && run.refusedPending > 0; k++) await sleep(100);
   lag.disable();
@@ -254,6 +269,7 @@ async function step(n) {
     relayMs: { n: run.relay.length, p50: r1(pct(run.relay, 0.5)), p95: r1(pct(run.relay, 0.95)), p99: r1(pct(run.relay, 0.99)), max: r1(pct(run.relay, 1)) },
     joinMs: { p50: r1(pct(run.joinMs, 0.5)), p95: r1(pct(run.joinMs, 0.95)), max: r1(pct(run.joinMs, 1)) },
     steadyS: r1(steadyS),
+    storms: { joinWorstSecond: A.joinStorm ? worstSecond(FRAMES, joinFrom, joinTo) : null, leaveWorstSecond: A.leaveStorm ? worstSecond(FRAMES, leaveFrom, leaveTo) : null },
     perClientPerSec: { msgs: r1(steady.msgs / steadyS / per), kbytes: r1(steady.bytes / steadyS / per / 1024) },
     roomPerSec: { inbound: r1(steady.sent / steadyS), outbound: r1(steady.msgs / steadyS), outboundMB: r2(steady.bytes / steadyS / 1048576) },
     rowsPerSnapshot: r1(run.snaps ? run.snapRows / run.snaps : 0),
@@ -273,7 +289,7 @@ async function step(n) {
 }
 
 // ---------- main ----------
-let WS_URL = null, LOAD_ROOM = false;
+let WS_URL = null, LOAD_ROOM = false, TRUTH = null;
 async function main() {
   if (A.bench) { const r = await bench(); if (A.out) writeFileSync(A.out, JSON.stringify(r, null, 2)); return; }
   const host = new URL(A.url).hostname;
@@ -287,6 +303,7 @@ async function main() {
   const busy = startRefusal({ online: mainBefore, remote, busyOk: A.busyOk });
   if (busy) { console.error(busy); process.exit(2); }
   console.log(`main room /presence before: ${mainBefore}`);
+  if (A.truth) TRUTH = createWriteStream(A.truth);
   const OBS = A.observer && LOAD_ROOM ? observer() : null;
   if (OBS) await sleep(1500);
   if (LOAD_ROOM && !A.noMainWatch) { WATCH = mainWatch(); await sleep(1500); if (WATCH.refused) { console.error('the main room refused the watch socket; not starting'); process.exit(2); } }
@@ -299,6 +316,7 @@ async function main() {
     results.push(r);
     console.log(`\n${r.drivers} drivers: joined ${r.joined}, live at end ${r.liveAtEnd}, refused ${r.refused} ${JSON.stringify(r.refusedBy)}, server closed ${JSON.stringify(r.serverClosed)}`);
     console.log(`  rtt ms p50/p95/p99/max ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max}; relay ${r.relayMs.p50}/${r.relayMs.p95}/${r.relayMs.p99}/${r.relayMs.max}; own poses back ${r.ownPoseReturn}`);
+    if (A.joinStorm || A.leaveStorm) console.log(`  storms: frames received room-wide in the worst second: join ${r.storms.joinWorstSecond ?? '-'}, leave ${r.storms.leaveWorstSecond ?? '-'}`);
     if (r.main) console.log(`  main room watch: ping p50/p95/max ${r.main.pingMs.p50}/${r.main.pingMs.p95}/${r.main.pingMs.max} ms (${r.main.pingMs.n})${r.main.refused ? ', REFUSED' : ''}${r.main.closed ? `, CLOSED ${r.main.closed}` : ''}`);
     console.log(`  per client ${r.perClientPerSec.msgs} msg/s ${r.perClientPerSec.kbytes} KB/s; rows per snapshot ${r.rowsPerSnapshot}; room in ${r.roomPerSec.inbound}/s out ${r.roomPerSec.outbound}/s (${r.roomPerSec.outboundMB} MB/s); workerd ${JSON.stringify(r.workerdCpu)}; generator lag p99 ${r.loadGenLoopLagMs.p99} ms${r.warning ? ' WARNING' : ''}`);
     const why = abortWhy(r);
@@ -316,6 +334,7 @@ async function main() {
   for (const r of results) console.log(`| ${r.drivers} | ${r.joined} | ${r.refused} | ${Object.entries(r.serverClosed).map(([k, v]) => `${k}×${v}`).join(', ') || '0'} | ${r.rttMs.p50}/${r.rttMs.p95}/${r.rttMs.p99}/${r.rttMs.max} | ${r.relayMs.p50}/${r.relayMs.p95} | ${r.main ? `${r.main.pingMs.p50}/${r.main.pingMs.p95}` : '-'} | ${r.perClientPerSec.msgs} | ${r.perClientPerSec.kbytes} | ${r.rowsPerSnapshot} | ${r.roomPerSec.inbound}/${r.roomPerSec.outbound} | ${r.workerdCpu?.steadyCores ?? '-'} |`);
   const report = { mode: 'drive', at: new Date().toISOString(), args: { ...A, steps: STEPS }, node: process.version, line: { len: LINE.len, lapS: LINE.lapS, source: LINE.source }, mainPresence: { before: mainBefore, after: mainAfter }, observer: observerResult, stopped, results };
   if (A.out) { writeFileSync(A.out, JSON.stringify(report, null, 2)); console.log(`\nwritten ${A.out}`); }
+  if (TRUTH) await new Promise(r => TRUTH.end(r));
   if (stopped) process.exitCode = 3;
 }
 main().then(() => process.exit(process.exitCode ?? 0), e => { console.error(e); process.exit(1); });
