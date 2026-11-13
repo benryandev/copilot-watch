@@ -80,3 +80,10 @@ export function lineAt(L, s, lat) {
 /** One line of world-load's --truth log: the pose a car sent, with its room id and the epoch ms it was sent (performance.timeOrigin
  * + performance.now(), the clock world-record.mjs writes as `ep`, so the two files join on id and time). */
 export const truthLine = (id, ep, m) => JSON.stringify([id, Math.round(ep * 100) / 100, m.x, m.z, m.h, m.s, m.l === 1 ? 1 : 0]);
+
+/** The most frames counted in any one second (`perSecond`: second → count) from `fromMs` to `toMs`. */
+export function worstSecond(perSecond, fromMs, toMs) {
+  let w = 0;
+  for (const [s, n] of perSecond) if (s * 1000 >= Math.floor(fromMs / 1000) * 1000 && s * 1000 <= toMs) w = Math.max(w, n);
+  return w;
+}

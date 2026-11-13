@@ -35,7 +35,7 @@ write({ rec: 1, url: A.url, at: new Date().toISOString(), timeOrigin: performanc
 let frames = 0, timers = [], stopping = false;
 const ws = new WebSocket(wsUrl, { headers: { origin: A.origin, 'user-agent': 'world-record', 'x-load-ip': 'recorder' } });
 ws.addEventListener('open', () => {
-  ws.send(JSON.stringify({ t: 'hi', v: 1, name: 'Recorder', zone: A.zone, raceTracks: true, near: true }));
+  ws.send(JSON.stringify({ t: 'hi', v: 1, name: 'Recorder', zone: A.zone, raceTracks: true, near: true, batch: true }));
   timers.push(setInterval(() => { try { ws.send(JSON.stringify({ t: 'p', x: sx, z: sz, h: sh, s: 0 })); } catch { /* closing */ } }, 1000));
   timers.push(setInterval(() => { const pn = performance.now(); try { ws.send(JSON.stringify({ t: 'ping', echo: pn })); write({ ping: pn, pn, ep: ep(pn) }); } catch { /* closing */ } }, 1000));
   console.log(`recording ${A.url} into ${A.out}`);

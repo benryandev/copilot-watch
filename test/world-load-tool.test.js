@@ -85,3 +85,11 @@ test('truthLine: [room id, epoch ms to 0.01, x, z, h, s, l] for each pose sent, 
   assert.equal(truthLine('ab12cd34', 1763000000123.4567, { t: 'p', x: 1.2, z: -3.4, h: 0.12, s: 30 }), '["ab12cd34",1763000000123.46,1.2,-3.4,0.12,30,0]');
   assert.equal(truthLine('x', 1, { t: 'p', x: 0, z: 0, h: 0, s: 0, l: 1 }), '["x",1,0,0,0,0,1]');
 });
+
+test('worstSecond: the most frames in any whole second between two times (the storms\' measure)', async () => {
+  const { worstSecond } = await import('../tools/load/world-load-lib.mjs');
+  const m = new Map([[10, 5], [11, 900], [12, 40], [20, 5000]]);
+  assert.equal(worstSecond(m, 10_000, 13_000), 900);
+  assert.equal(worstSecond(m, 10_000, 12_999), 900);
+  assert.equal(worstSecond(m, 0, 5_000), 0);
+});
