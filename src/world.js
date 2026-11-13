@@ -256,14 +256,14 @@ export class Room {
     if (this.blocked('s:' + id, now) || this.blocked('i:' + ipKey, now)) return { ok: false, error: 'blocked' };
     if ([...this.players.values()].filter(p => p.ipKey === ipKey).length >= WORLD_IP_MAX) return { ok: false, error: 'ip' };
     if (this.players.size >= this.max) return { ok: false, error: 'full' };
-    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, pose: null, times: [], tokens: WORLD_POSE_BURST, tokensAt: now, pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
+    this.players.set(id, { id, ipKey, since: now, joined: false, name: null, colour: null, zone: 'hub', device: null, car: null, raceTracks: false, nearOk: false, batch: false, others: true, views: [], pose: null, times: [], tokens: WORLD_POSE_BURST, tokensAt: now, pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: now });
     return { ok: true };
   }
 
   /** What the shell stores on the socket so the roster survives hibernation. */
   attachment(id) {
     const p = this.players.get(id);
-    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}), ...(p.batch ? { bt: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
+    return p?.joined ? { id: p.id, name: p.name, colour: p.colour, ipKey: p.ipKey, since: p.since, heardAt: p.lastMsg, ...(p.zone !== 'hub' ? { zone: p.zone } : {}), ...(p.device ? { device: p.device } : {}), ...carOf(p), ...(p.raceTracks ? { rt: 1 } : {}), ...(p.nearOk ? { nr: 1 } : {}), ...(p.batch ? { bt: 1 } : {}), ...(p.others === false ? { oh: 1 } : {}) } : null; // hub, no device, no car and a page from before tracks are the defaults, left out
   }
 
   /** Rebuild joined players from stored attachments after a wake-up. */
@@ -271,7 +271,7 @@ export class Room {
     for (const e of entries) {
       if (!e?.id) continue;
       // Last heard is what the attachment says (refreshed every 30 s of messages), else when it joined: a wake-up must not make a dead socket look alive
-      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, batch: e.bt === 1, pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
+      this.players.set(e.id, { id: e.id, ipKey: e.ipKey, since: e.since, joined: true, name: e.name, colour: e.colour, zone: parseZone(e.zone), device: parseDevice(e.device), car: parseCar(e.car), raceTracks: e.rt === 1, nearOk: e.nr === 1, batch: e.bt === 1, others: e.oh !== 1, views: [], pose: null, times: [], pings: [], races: [], emotes: [], dropped: [], lastJump: -Infinity, bad: 0, renamedAt: -Infinity, lastMsg: e.heardAt ?? e.since ?? now });
       this.colourN++;
     }
   }
@@ -376,6 +376,7 @@ export class Room {
       p.raceTracks = m.raceTracks === true; // a page that sends race.open with its track and can drive to any race track
       p.nearOk = m.near === true; // a page that puts away the cars named in a snapshot's o: it may get the crowd's cut
       p.batch = m.batch === true; // a page that reads the roster frame: it gets joins and leaves gathered, once per flush
+      p.others = m.others !== false; // a page hiding other drivers gets no pose snapshots (13 Nov 2026); its own car is still sent
       p.joined = true; p.bad = 0;
       const peers = this.joined().filter(o => o !== p).map(o => this.peerView(o));
       const race = this.race && this.race.state !== 'done' && this.seesRace(p, this.race) ? { ...this.raceView(), t: undefined, state: this.race.state, order: this.order() } : null;
@@ -414,6 +415,14 @@ export class Room {
       const asked = typeof m.name === 'string' ? m.name.slice(0, 40) : '';
       const named = pick.reason ? { t: 'named', name: p.name, reason: pick.reason, asked } : { t: 'named', name: p.name };
       return { out: [msg(id, named), ...this.broadcast({ t: 'rename', id, name: p.name }, id)] };
+    }
+    if (m.t === 'others') { // show or hide other drivers without reconnecting
+      if (typeof m.show !== 'boolean') return bad();
+      p.bad = 0;
+      if (over(p.views ||= [], 2)) return flooded();
+      if (m.show && !p.others) p.nearSet = null; // shown again: its first cut names every car outside it, as on joining
+      p.others = m.show;
+      return { out: [] };
     }
     if (m.t === 'emote') {
       if (!Number.isInteger(m.e) || m.e < 0 || m.e >= EMOTE_COUNT) return bad();
@@ -607,7 +616,7 @@ export class Room {
     const out = [];
     out.push(...churn);
     for (const o of this.players.values()) {
-      const s = o.joined && snaps.get(o.zone);
+      const s = o.joined && o.others !== false && snaps.get(o.zone); // a page hiding other drivers gets no snapshots at all
       if (!s) continue;
       if (!o.nearOk || !this.crowded.has(o.zone)) { o.nearSet = null; out.push(msg(o.id, s)); continue; }
       let c = crowd.get(o.zone);
