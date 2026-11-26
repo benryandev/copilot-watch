@@ -7,7 +7,7 @@
 //                      posted before ghosts existed (the page then rebuilds a ghost from the checkpoint times)
 //   race:ip:<hash>     {t, n}: posts from one address in the window that began at t (RACE_RATE_BURST per RACE_RATE_SEC; the key
 //                      lives 60 s, KV's minimum TTL). The IP is hashed, never stored.
-//   race:stats:<track>:<YYYY-MM-DD>  {open, found, start, finish, post}: visitors per UTC day who reached each stage
+//   race:stats:<track>:<YYYY-MM-DD>  {open, loaded, drive, found, start, finish, post}: visitors per UTC day who reached each stage
 //   race:seen:<hash>   one per IP, track, day and stage, so a visitor counts once per stage per day; expires after 2 days
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
@@ -42,8 +42,9 @@ export const RACE_TRACE_WINDOW_MS = 1000; // the trace speed limit is also check
 export const RACE_TRACE_END_FRAME_S = 1 / 30;
 export const RACE_TRACE_ROUNDING = 0.3; // m: two positions each rounded to 0.1 m can differ by this much with no movement at all
 export const RACE_ADMIN_HEADER = 'x-race-admin';
-// Funnel stages, in order. "post" is counted here when a time is accepted; the page sends the rest.
-export const RACE_EVENTS = ['open', 'found', 'start', 'finish', 'post'];
+// Funnel stages, in order. "post" is counted here when a time is accepted; the page sends the rest. "loaded" (the loader
+// finished) and "drive" (the visitor's first throttle) were added 27 Nov 2026 to tell apart where page opens drop off.
+export const RACE_EVENTS = ['open', 'loaded', 'drive', 'found', 'start', 'finish', 'post'];
 export const RACE_STATS_DAYS = 90;
 
 // ---- names ----
