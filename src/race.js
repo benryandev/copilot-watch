@@ -7,7 +7,8 @@
 //                      posted before ghosts existed (the page then rebuilds a ghost from the checkpoint times)
 //   race:ip:<hash>     {t, n}: posts from one address in the window that began at t (RACE_RATE_BURST per RACE_RATE_SEC; the key
 //                      lives 60 s, KV's minimum TTL). The IP is hashed, never stored.
-//   race:stats:<track>:<YYYY-MM-DD>  {open, loaded, drive, found, start, finish, post}: visitors per UTC day who reached each stage
+//   race:stats:<track>:<YYYY-MM-DD>  {open, found, start, finish, post}: visitors per UTC day who reached each stage (until 27 Nov 2026; still read)
+//   race:n:<track>:<YYYY-MM-DD>:<stage>:<random>  one per counted visit from 27 Nov 2026, kept 91 days; a day's count is a list of them
 //   race:seen:<hash>   one per IP, track, day and stage, so a visitor counts once per stage per day; expires after 2 days
 // Times are checked against the track (src/race-tracks.js): every checkpoint segment must take at least its length / the entry's segMaxSpeed, and the lap at least its minMs.
 
@@ -236,7 +237,12 @@ const ipKey = async ip => 'race:ip:' + await hashHex(`race:${ip}`);
 // ---- funnel counts ----
 
 const utcDay = now => new Date(now).toISOString().slice(0, 10);
-const statsKey = (track, day) => `race:stats:${track}:${day}`;
+const statsKey = (track, day) => `race:stats:${track}:${day}`; // one JSON of every stage's count: written until 27 Nov 2026, read still
+// One marker per counted visit, from 27 Nov 2026: track, day, stage and a random id, nothing about the visitor. Reading a
+// day's count back is a list of its markers, so visits arriving together can no longer overwrite each other's count (the
+// single JSON's read-then-write lost the page's open, loaded and drive when they landed within a second)
+const markPrefix = (track, day) => `race:n:${track}:${day}:`;
+const randomHex = () => [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
 
 /** What kind of browser a user agent says it is: headless, bot, mobile, desktop, or none when it sent nothing. */
 export function uaClass(ua) {
@@ -262,26 +268,30 @@ export function openLine(req, body) {
   };
 }
 
-/** Count one visitor reaching a stage today, once per IP. Counts are approximate under bursts (KV read, then write). */
+/** Count one visitor reaching a stage today, once per IP: a marker key of its own, so no count is read and rewritten. */
 export async function countEvent(kv, track, kind, ip, now = Date.now()) {
   const day = utcDay(now);
   const seen = 'race:seen:' + await hashHex(`seen:${track}:${day}:${kind}:${ip}`);
   if (await kv.get(seen)) return false;
   await kv.put(seen, '1', { expirationTtl: 2 * 86400 });
-  const k = statsKey(track, day);
-  const c = (await kv.get(k, 'json')) || {};
-  c[kind] = (c[kind] || 0) + 1;
-  await kv.put(k, JSON.stringify(c), { expirationTtl: (RACE_STATS_DAYS + 1) * 86400 });
+  await kv.put(markPrefix(track, day) + `${kind}:${randomHex()}`, '1', { expirationTtl: (RACE_STATS_DAYS + 1) * 86400 });
   return true;
 }
 
-/** The last `days` UTC days of counts, newest first, every stage filled in. */
+/** The last `days` UTC days of counts, newest first, every stage filled in: a day's markers plus any count stored the old way. */
 export async function getStats(kv, track, days, now = Date.now()) {
   const out = [];
   for (let i = 0; i < days; i++) {
     const day = utcDay(now - i * 86400000);
     const c = (await kv.get(statsKey(track, day), 'json')) || {};
-    out.push({ day, ...Object.fromEntries(RACE_EVENTS.map(e => [e, c[e] || 0])) });
+    const n = {}, prefix = markPrefix(track, day);
+    let cursor;
+    do {
+      const page = await kv.list({ prefix, cursor });
+      for (const { name } of page.keys) { const kind = name.slice(prefix.length).split(':')[0]; n[kind] = (n[kind] || 0) + 1; }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    out.push({ day, ...Object.fromEntries(RACE_EVENTS.map(e => [e, (c[e] || 0) + (n[e] || 0)])) });
   }
   return out;
 }

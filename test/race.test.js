@@ -384,6 +384,27 @@ test('funnel: page events count once per IP per stage per day; posts count on ac
   ]);
 });
 
+test('funnel: stages one visitor sends at the same moment are all counted (each stage has its own key, 27 Nov 2026)', async () => {
+  // Real KV has latency: a read returns what was stored when it started, and a write lands a little later, so two
+  // requests in flight together can both read before either writes
+  const base = memKV(), wait = () => new Promise(r => setTimeout(r, 5));
+  const KV = { ...base, get: async (k, t) => { const v = await base.get(k, t); await wait(); return v; }, put: async (k, v, o) => { await wait(); return base.put(k, v, o); } };
+  const e = env({ RACE_ADMIN_TOKEN: ADMIN, KV });
+  const ev = (kind, ip) => handleRaceApi(req('POST', '/race/event', { ip, body: { track: TRACK, kind }, headers: { 'content-type': 'text/plain' } }), e, { now: NOW });
+  // The page's open, loaded and drive can arrive within a second of each other; two visitors' opens can too
+  await Promise.all([ev('open', '9.9.9.9'), ev('loaded', '9.9.9.9'), ev('drive', '9.9.9.9'), ev('open', '9.9.9.8')]);
+  const { days } = await (await handleRaceApi(req('GET', `/race/stats?track=${TRACK}&days=1`, { headers: { [RACE_ADMIN_HEADER]: ADMIN } }), e, { now: NOW })).json();
+  assert.deepEqual(days[0], { day: '2026-10-30', open: 2, loaded: 1, drive: 1, found: 0, start: 0, finish: 0, post: 0 });
+});
+
+test('funnel: a day stored before the split (one key for every stage) still reads, added to the per-stage keys', async () => {
+  const e = env({ RACE_ADMIN_TOKEN: ADMIN });
+  await e.KV.put(`race:stats:${TRACK}:2026-10-30`, JSON.stringify({ open: 5, found: 2, start: 1 }));
+  await handleRaceApi(req('POST', '/race/event', { ip: '9.9.9.9', body: { track: TRACK, kind: 'open' }, headers: { 'content-type': 'text/plain' } }), e, { now: NOW });
+  const { days } = await (await handleRaceApi(req('GET', `/race/stats?track=${TRACK}&days=1`, { headers: { [RACE_ADMIN_HEADER]: ADMIN } }), e, { now: NOW })).json();
+  assert.deepEqual(days[0], { day: '2026-10-30', open: 6, loaded: 0, drive: 0, found: 2, start: 1, finish: 0, post: 0 });
+});
+
 // ---- ghost traces ----
 
 /** A believable trace for lap L: a straight line at the lap's average speed, ten samples a second, ending on the lap time. */
