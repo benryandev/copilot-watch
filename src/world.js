@@ -185,7 +185,7 @@ export const RACE_MSG_MAX_HZ = 2; // race.open/join/leave per second per socket
 // deploy with a broken registry fails loudly rather than racing on a wrong count. WORLD_HUB_TRACK is the track of a race
 // opened by a page from before tracks (no raceTracks in its hi, no track in its open), and the only one such pages hear.
 export const WORLD_HUB_TRACK = 'realfi-v1';
-export const WORLD_RACE_TRACKS = Object.freeze(['realfi-v1', 'lagoon-v2']);
+export const WORLD_RACE_TRACKS = Object.freeze(['realfi-v1', 'lagoon-v2', 'enzo-v1']);
 for (const id of WORLD_RACE_TRACKS) if (!raceTrack(id)) throw new Error(`world: the race track ${id} is not open in the registry`);
 if (!WORLD_RACE_TRACKS.includes(WORLD_HUB_TRACK)) throw new Error(`world: the hub track ${WORLD_HUB_TRACK} is not a race track`);
 export const RACE_CHECKPOINTS = raceTrack(WORLD_HUB_TRACK).checkpoints.length; // RealFi's: a page from before tracks races there

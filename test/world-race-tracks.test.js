@@ -9,7 +9,7 @@ const to = (out, id) => out.filter(([i]) => i === id).map(([, m]) => m);
 const NEW = { raceTracks: true };
 const hi = (r, id, name, now = 0, extra = NEW) => { r.open(id, { ipKey: 'k' + id }, now); return r.onMessage(id, JSON.stringify({ t: 'hi', v: 1, name, ...extra }), now); };
 const send = (r, id, m, now) => r.onMessage(id, JSON.stringify(m), now);
-const TRACK_ERR = { t: 'err', error: 'race_track', why: 'Live races run on the RealFi Raceway and The Lagoon' };
+const TRACK_ERR = { t: 'err', error: 'race_track', why: 'Live races run on the RealFi Raceway, The Lagoon and the Circuito Enzo' };
 const OLD_ERR = { t: 'err', error: 'race_zone', why: 'A race is on at The Lagoon. Reload the page to join it' };
 /** n new clients, p0 opens on `track`, the rest join, and the race goes running. */
 function running(track, n = 2) {
@@ -18,8 +18,8 @@ function running(track, n = 2) {
   r.timers(17_000); r.timers(20_000); assert.equal(r.race.state, 'running'); return r;
 }
 
-test('the hub race tracks are RealFi and the Lagoon, each open in the registry', () => {
-  assert.deepEqual([...WORLD_RACE_TRACKS], ['realfi-v1', 'lagoon-v2']); assert.ok(Object.isFrozen(WORLD_RACE_TRACKS));
+test('the hub race tracks are RealFi, the Lagoon and Circuito Enzo, each open in the registry', () => {
+  assert.deepEqual([...WORLD_RACE_TRACKS], ['realfi-v1', 'lagoon-v2', 'enzo-v1']); assert.ok(Object.isFrozen(WORLD_RACE_TRACKS));
   for (const id of WORLD_RACE_TRACKS) assert.ok(RACE_TRACKS[id], id);
   assert.equal(RACE_CHECKPOINTS, 5, 'RealFi\'s count, as before');
 });

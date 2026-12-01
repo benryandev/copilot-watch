@@ -12,6 +12,7 @@ const FIX = JSON.parse(readFileSync(new URL('./fixtures/comp-addresses.json', im
 const O = RACE_ORIGINS[0], DEV = 'a'.repeat(32), DEV2 = 'b'.repeat(32);
 const all = openTracks(registry, []); // enzo-v1 is closed in the default registry; tests open it through the lookup
 const lookup = id => all[id] ?? null;
+const closedLookup = id => (id === 'enzo-v1' ? null : all[id] ?? null); // enzo-v1 opened 2 Dec 2026; the closed path is kept for a future hidden track
 const NOW = Date.UTC(2026, 10, 20);
 const env = () => ({ KV: memKV() });
 const req = (method, path, { body, origin = O, ip = '9.9.9.9' } = {}) => new Request(`https://w${path}`, {
@@ -43,7 +44,7 @@ test('refusals come in the specified order', async () => {
   assert.equal(r.status, 403); assert.equal(await err(r), 'origin');
   r = await enter(e, '{nope'); assert.equal(r.status, 400); assert.equal(await err(r), 'bad_json');
   r = await enter(e, good({ comp: 'other' })); assert.equal(r.status, 404); assert.equal(await err(r), 'unknown_comp');
-  r = await handleCompApi(req('POST', '/comp/enter', { body: good() }), e, { now: NOW }); // default lookup: closed, answered as an unknown route
+  r = await handleCompApi(req('POST', '/comp/enter', { body: good() }), e, { now: NOW, lookup: closedLookup }); // closed, answered as an unknown route
   assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
   r = await enter(e, good(), { now: COMP.payAt }); assert.equal(r.status, 403); assert.equal(await err(r), 'closed');
   r = await enter(e, good({ name: '' })); assert.equal(r.status, 400); assert.equal(await err(r), 'bad_name');
@@ -51,14 +52,17 @@ test('refusals come in the specified order', async () => {
   assert.equal(await e.KV.get(countKey(COMP)), null);
 });
 
-test('closed track answers 404 not_found on every /comp/ route, default lookup, as for a route that does not exist', async () => {
+test('closed track answers 404 not_found on every /comp/ route, as for a route that does not exist', async () => {
   const e = env();
   for (const [m, p, body] of [['POST', '/comp/enter', good()], ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`], ['GET', `/comp/standings?comp=${COMP.id}`], ['GET', '/comp/nothing']]) {
-    const r = await handleCompApi(req(m, p, { body }), e, { now: NOW });
+    const r = await handleCompApi(req(m, p, { body }), e, { now: NOW, lookup: closedLookup });
     assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
   }
-  const r = await handler.fetch(req('POST', '/comp/enter', { body: good() }), e, { waitUntil() {} });
-  assert.equal(r.status, 404); assert.equal(await err(r), 'not_found');
+});
+test('open (2 Dec 2026): the worker answers the entry routes on enzo-v1 for everyone', async () => {
+  const e = env();
+  const r = await handler.fetch(req('GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`), e, { waitUntil() {} });
+  assert.equal(r.status, 200); assert.equal((await r.json()).entered, false);
 });
 
 test('OPTIONS preflight answers as the race routes do', async () => {
@@ -642,32 +646,15 @@ test('Durable Object path: with no frozen copy in the object, snapshot=1 reads t
   assert.equal(snap.source, 'frozen'); assert.deepEqual(snap.rows.map(r => r.name), ['P1']);
 });
 
-test('without a valid key the closed track answers exactly as today; with it every route works', async () => {
+test('open (2 Dec 2026): enzo-v1 answers the same with no key, a wrong key, an empty one or the right one', async () => {
   const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
-  const lap = lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV });
-  const calls = [
-    ['GET', '/race/top?track=enzo-v1', undefined, 404, 'unknown_track'],
-    ['GET', '/race/ghost?track=enzo-v1', undefined, 404, 'unknown_track'],
-    ['POST', '/race/time', lap, 400, 'unknown_track'],
-    ['POST', '/comp/enter', good(), 404, 'not_found'], // minor 6: every /comp/ route answers the generic not_found while the track is closed
-    ['GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, undefined, 404, 'not_found'],
-    ['GET', '/comp/entered?comp=nope', undefined, 404, 'not_found'],
-    ['GET', `/comp/standings?comp=${COMP.id}`, undefined, 404, 'not_found'],
-    ['GET', '/comp/preview-key', undefined, 404, 'not_found'],
-  ];
-  for (const [label, hdr, env] of [['none', undefined, penv()], ['wrong', 'f'.repeat(16), penv()], ['empty', '', penv()], ['no token', k, { KV: memKV() }]]) {
-    for (const [m, p, body, status, code] of calls) {
-      const r = await wf(env, m, p, { body, hdr });
-      assert.equal(r.status, status, `${label} ${p}`); assert.equal(await err(r), code, `${label} ${p}`);
-    }
-    assert.equal(await env.KV.get(boardKey('enzo-v1')), null, label);
+  for (const [label, hdr, env] of [['none', undefined, penv()], ['wrong', 'f'.repeat(16), penv()], ['empty', '', penv()], ['no token', k, { KV: memKV() }], ['key', k, penv()]]) {
+    assert.equal((await wf(env, 'GET', '/race/top?track=enzo-v1', { hdr })).status, 200, label);
+    assert.equal((await wf(env, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr })).status, 200, label);
+    assert.equal((await wf(env, 'GET', '/race/ghost?track=enzo-v1', { hdr })).status, 200, label);
+    assert.equal((await wf(env, 'GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, { hdr })).status, 200, label);
+    assert.equal((await wf(env, 'GET', '/comp/preview-key', { hdr })).status, 403, `${label}: the preview key route is admin only`);
   }
-  const e = penv();
-  assert.equal((await wf(e, 'GET', '/race/top?track=enzo-v1', { hdr: k })).status, 200);
-  assert.equal((await wf(e, 'GET', '/race/ghost?track=enzo-v1', { hdr: k })).status, 200);
-  assert.equal((await wf(e, 'POST', '/race/time', { body: lap, hdr: k })).status, 200);
-  assert.equal((await wf(e, 'GET', `/comp/entered?comp=${COMP.id}&device=${DEV}`, { hdr: k })).status, 200);
-  assert.equal((await wf(e, 'POST', '/comp/enter', { body: good(), hdr: k })).status, 200);
 });
 
 test('a rank 1 preview post makes no call to the world binding, and neither does a preview Lagoon post; a Lagoon post without the header still announces', async () => {
@@ -688,7 +675,7 @@ test('GET /comp/preview-key needs the admin header and is the only place the key
   const logs = [], orig = [console.log, console.warn]; console.log = console.warn = (...a) => logs.push(a.join(' '));
   try {
     const no = await wf(e, 'GET', '/comp/preview-key');
-    assert.equal(no.status, 404); assert.ok(!(await no.text()).includes(k)); // closed track, no header: not_found (minor 6)
+    assert.equal(no.status, 403); assert.ok(!(await no.text()).includes(k)); // open track, no header: admin only
     assert.equal((await wf(e, 'GET', '/comp/preview-key', { hdr: k })).status, 403, 'the preview key is not admin');
     const r = await wf(e, 'GET', '/comp/preview-key', { admin: true });
     assert.equal(r.status, 200);
@@ -707,36 +694,23 @@ test('the preflight for an allowed origin lists the preview header on /race/ and
 });
 
 // ---- Task 4b fix: the admin header alone reaches the closed track's cleanup routes ----
-test('the admin header alone opens enzo-v1 for the cleanup routes; the public view is unchanged', async () => {
-  const k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
+test('the admin header reaches enzo-v1\'s cleanup routes: list all rows, delete one by id', async () => {
   const e = penv();
-  assert.equal((await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }), hdr: k })).status, 200);
+  assert.equal((await wf(e, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Pre', 47200, { device: DEV }) })).status, 200);
   const adminTop = await wf(e, 'GET', '/race/top?track=enzo-v1', { admin: true });
   assert.equal(adminTop.status, 200);
   const all = (await adminTop.json()).all; assert.equal(all.length, 1);
-  const stats = await wf(e, 'GET', '/race/stats?track=enzo-v1', { admin: true });
-  assert.equal(stats.status, 200);
-  for (const p of ['/race/top?track=enzo-v1', '/race/ghost?track=enzo-v1', '/race/stats?track=enzo-v1']) {
-    const r = await wf(e, 'GET', p);
-    assert.ok([403, 404].includes(r.status), p); // public (no headers): as before
-  }
-  assert.equal((await wf(e, 'GET', '/race/top?track=enzo-v1')).status, 404);
+  assert.equal((await wf(e, 'GET', '/race/stats?track=enzo-v1', { admin: true })).status, 200);
+  assert.equal((await wf(e, 'GET', '/race/top?track=enzo-v1')).status, 200, 'open: the public board answers');
   const del = await wf(e, 'DELETE', '/race/time', { body: { track: 'enzo-v1', id: all[0].id }, admin: true });
   assert.equal(del.status, 200); assert.equal((await del.json()).removed, 1);
   assert.equal(JSON.parse(await e.KV.get(boardKey('enzo-v1'))).length, 0);
-  // admin alone may also post; it is the admin, but a closed track never announces a record
-  const w = { calls: 0 }; const e2 = penv({ WORLD: { fetch: async () => { w.calls++; return new Response('{}'); } } });
-  assert.equal((await wf(e2, 'POST', '/race/time', { body: lapOf(E1, 'enzo-v1', 'Adm', 47200, { device: DEV }), admin: true })).status, 200);
-  assert.equal(w.calls, 0);
-  // a wrong admin header gets nothing
-  const bad = await handler.fetch(new Request('https://w/race/top?track=enzo-v1', { headers: { origin: O, [RACE_ADMIN_HEADER]: 'nope' } }), e, { waitUntil() {} });
-  assert.equal(bad.status, 404);
 });
 
 test('an empty preview header with no token configured, and an open track with and without the key', async () => {
   const none = { KV: memKV() }, k = await previewKey({ RACE_ADMIN_TOKEN: PTOK });
   const r = await wf(none, 'GET', '/race/top?track=enzo-v1', { hdr: '' });
-  assert.equal(r.status, 404); assert.equal(await err(r), 'unknown_track');
+  assert.equal(r.status, 200); // open from 2 Dec 2026
   const e = penv(), a = await wf(e, 'GET', '/race/top?track=lagoon-v2'), b = await wf(e, 'GET', '/race/top?track=lagoon-v2', { hdr: k });
   assert.equal(await a.text(), await b.text()); assert.equal(a.status, b.status);
 });

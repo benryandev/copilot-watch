@@ -18,7 +18,7 @@ function isOpen(t) {
  * here): Circuito Enzo, 11 Nov 2026, until the owner opens it. A closed id is absent from RACE_TRACKS, so a lap, a board read,
  * a ghost read, a funnel event and a stats read for it all fail unknown_track and nothing is stored; it stays in TRACK_IDS, so
  * its zone is still known to the room. To open it, remove its id here. */
-export const CLOSED_TRACKS = Object.freeze(['enzo-v1']);
+export const CLOSED_TRACKS = Object.freeze([]); // Circuito Enzo opened 2 Dec 2026, 10:00 Brisbane (00:00 UTC)
 /** The open entries of a registry JSON, each reduced to { name, checkpoints, length, minMs, maxSpeed, segMaxSpeed }. */
 export function openTracks(json, closed = CLOSED_TRACKS) {
   const out = {};

@@ -742,9 +742,9 @@ test('room: the version names the deploy (13 Nov 2026: the gate read, the pose a
   assert.equal(WORLD_VERSION, '2026-11-13.5');
 });
 
-// Circuito Enzo (11 Nov 2026): closed in the registry, its zone and its far corner still belong to the room
-test('enzo-v1 is a known zone while closed, and a pose at the track\'s far corner (45 m inside the site\'s 575 m edge) passes', () => {
-  assert.equal(parseZone('enzo-v1'), 'enzo-v1'); assert.ok(!WORLD_RACE_TRACKS.includes('enzo-v1'), 'no live races there');
+// Circuito Enzo (11 Nov 2026; open 2 Dec 2026): its zone and its far corner belong to the room
+test('enzo-v1 is a known zone, and a pose at the track\'s far corner (45 m inside the site\'s 575 m edge) passes', () => {
+  assert.equal(parseZone('enzo-v1'), 'enzo-v1'); assert.ok(WORLD_RACE_TRACKS.includes('enzo-v1'), 'live races run there');
   const r = 575 - 45, a = Math.PI / 4;
   assert.equal(parsePose({ x: r * Math.cos(a), z: -r * Math.sin(a), h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 575 + 30, h: 0, s: 0 }).ok, true); assert.equal(parsePose({ x: 0, z: 606, h: 0, s: 0 }).ok, false);
 });

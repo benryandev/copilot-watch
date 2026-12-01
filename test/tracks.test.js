@@ -51,20 +51,20 @@ test("src/tracks.json matches the site's copy (skipped when no sibling checkout 
   assert.equal(readFileSync(resolve(root, 'src/tracks.json'), 'utf8'), readFileSync(sib, 'utf8'));
 });
 
-// Circuito Enzo (11 Nov 2026): in the registry with its limits, closed until the owner opens it.
+// Circuito Enzo (11 Nov 2026): in the registry with its limits; opened 2 Dec 2026.
 const OLD = JSON.parse(readFileSync(resolve(import.meta.dirname, 'fixtures/tracks-before-enzo.json'), 'utf8'));
-test('enzo-v1 is in the registry with the limits the site generated, and closed on purpose', () => {
+test('enzo-v1 is in the registry with the limits the site generated, and open', () => {
   const e = registry['enzo-v1'];
   assert.equal(e.name, 'Circuito Enzo'); assert.equal(e.length, 1181); assert.equal(e.minMs, 37794); assert.equal(e.maxSpeed, 36.3); assert.equal(e.segMaxSpeed, 43.9); // the 38,963 floor of 12 Nov 2026; maxSpeed covers its fastest second (C1)
-  assert.deepEqual([...CLOSED_TRACKS], ['enzo-v1']); assert.ok(Object.isFrozen(CLOSED_TRACKS));
-  assert.equal(raceTrack('enzo-v1'), null); assert.ok(!('enzo-v1' in RACE_TRACKS)); assert.ok(TRACK_IDS.includes('enzo-v1'), 'the zone is still known');
+  assert.deepEqual([...CLOSED_TRACKS], []); assert.ok(Object.isFrozen(CLOSED_TRACKS));
+  assert.equal(raceTrack('enzo-v1'), RACE_TRACKS['enzo-v1']); assert.ok(raceTrack('enzo-v1')); assert.ok(TRACK_IDS.includes('enzo-v1'), 'the zone is known');
 });
 test('the two open tracks\' registry entries are byte-identical to before Enzo', () => {
   for (const id of ['realfi-v1', 'lagoon-v2']) {
     assert.equal(JSON.stringify(registry[id]), JSON.stringify(OLD[id]), id);
     assert.equal(JSON.stringify(RACE_TRACKS[id]), JSON.stringify(openTracks(OLD)[id]), `${id} reduced`);
   }
-  assert.deepEqual(Object.keys(RACE_TRACKS).sort(), ['lagoon-v2', 'realfi-v1']);
+  assert.deepEqual(Object.keys(RACE_TRACKS).sort(), ['enzo-v1', 'lagoon-v2', 'realfi-v1']);
 });
 test('openTracks keeps a closed id out and everything else as before', () => {
   const full = { name: 'Y', checkpoints: [10, 20], length: 30, minMs: 1000, maxSpeed: 29, segMaxSpeed: 36 };

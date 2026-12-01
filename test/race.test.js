@@ -562,18 +562,18 @@ test('limits come from the entry: a lap under minMs is refused, one at minMs acc
   assert.equal((await post(env(), good(at(T.minMs)))).status, 200);
 });
 
-// Circuito Enzo (11 Nov 2026): in the registry with limits, closed. A refused lap writes nothing at all.
-test('enzo-v1 while closed: a valid-looking lap is refused unknown_track and nothing is stored (no row, no ghost, no board row, no funnel count)', async () => {
+// Circuito Enzo (11 Nov 2026): in the registry with limits; open from 2 Dec 2026. The same lap that was refused while closed now posts.
+test('enzo-v1 open: a valid-looking lap posts, makes a row, and top and ghost answer for enzo-v1', async () => {
   const E = registry['enzo-v1'], e = env();
   const at = ms => ({ ms, splits: E.checkpoints.map(d => Math.round((d / E.length) * ms)) });
   const L = at(Math.round(E.length * 1000 / 25)); // 25 m/s, inside both limits
   const tr = []; for (let t = 0; t <= L.ms; t += 100) tr.push([t, (E.length * t) / L.ms, 0, 0]); if (tr.at(-1)[0] !== L.ms) tr.push([L.ms, E.length, 0, 0]);
   const r = await post(e, { track: 'enzo-v1', name: 'Ben', ...L, trace: tr });
-  assert.equal(r.status, 400); assert.equal(await err(r), 'unknown_track');
-  for (const path of ['top', 'ghost']) { const g = await handleRaceApi(req('GET', `/race/${path}?track=enzo-v1`), e); assert.equal(g.status, 404); assert.equal(await err(g), 'unknown_track'); }
-  const ev = await handleRaceApi(req('POST', '/race/event', { body: { track: 'enzo-v1', kind: 'open' } }), e); assert.equal(ev.status, 400);
-  assert.deepEqual([...e.KV.m.keys()].filter(k => !k.startsWith('race:ip:')), [], 'only the post\'s rate key may exist: no race:top, race:stats or race:seen row');
-  assert.deepEqual(await (await handleRaceApi(req('GET', `/race/top?track=${TRACK}`), e)).json(), { track: TRACK, top: [] });
+  assert.equal(r.status, 200);
+  const top = await handleRaceApi(req('GET', '/race/top?track=enzo-v1'), e); assert.equal(top.status, 200);
+  const tj = await top.json(); assert.equal(tj.track, 'enzo-v1'); assert.equal(tj.top.length, 1); assert.equal(tj.top[0].ms, L.ms);
+  const g = await handleRaceApi(req('GET', '/race/ghost?track=enzo-v1'), e); assert.equal(g.status, 200);
+  assert.deepEqual(await (await handleRaceApi(req('GET', `/race/top?track=${TRACK}`), e)).json(), { track: TRACK, top: [] }, 'the other boards are untouched');
 });
 
 test('a track that is not open is unknown_track on post, top and ghost', async () => {
