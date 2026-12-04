@@ -55,7 +55,7 @@ test("src/tracks.json matches the site's copy (skipped when no sibling checkout 
 const OLD = JSON.parse(readFileSync(resolve(import.meta.dirname, 'fixtures/tracks-before-enzo.json'), 'utf8'));
 test('enzo-v1 is in the registry with the limits the site generated, and open', () => {
   const e = registry['enzo-v1'];
-  assert.equal(e.name, 'Circuito Enzo'); assert.equal(e.length, 1181); assert.equal(e.minMs, 37794); assert.equal(e.maxSpeed, 36.3); assert.equal(e.segMaxSpeed, 43.9); // the 38,963 floor of 12 Nov 2026; maxSpeed covers its fastest second (C1)
+  assert.equal(e.name, 'Circuito Enzo'); assert.equal(e.length, 1181); assert.equal(e.minMs, 37794); assert.equal(e.maxSpeed, 36.3); assert.equal(e.segMaxSpeed, 68); // the 38,963 floor of 12 Nov 2026; maxSpeed covers its fastest second (C1); segMaxSpeed raised 4 Dec 2026 for the south west corner's grass cut (copilot-check qa/enzo-cut-unit.mjs)
   assert.deepEqual([...CLOSED_TRACKS], []); assert.ok(Object.isFrozen(CLOSED_TRACKS));
   assert.equal(raceTrack('enzo-v1'), RACE_TRACKS['enzo-v1']); assert.ok(raceTrack('enzo-v1')); assert.ok(TRACK_IDS.includes('enzo-v1'), 'the zone is known');
 });
